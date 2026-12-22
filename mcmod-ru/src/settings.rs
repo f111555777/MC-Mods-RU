@@ -83,6 +83,10 @@ pub struct Settings {
     pub pack_name: String,
     /// Подставлять имя пака по выбранным модам (иначе берётся pack_name как есть).
     pub auto_pack_name: bool,
+    /// Путь к ресурспаку, записанному прошлым запуском. Удаляется при смене имени
+    /// или папки вывода, чтобы старые zip с прошлыми названиями не накапливались.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_pack_path: Option<PathBuf>,
     pub pack_format: u32,
     pub glossary_path: String,
     /// Копировать готовый ресурспак в <игра>/resourcepacks.
@@ -131,6 +135,7 @@ impl Default for Settings {
             library_migrate_legacy: true,
             pack_name: "mody-ru (RU)".into(),
             auto_pack_name: true,
+            last_pack_path: None,
             pack_format: 15,
             glossary_path: String::new(),
             install_to_game: true,

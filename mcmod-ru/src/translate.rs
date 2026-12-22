@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::library::{self, Library, Origin};
 use crate::model::{ModEntry, Progress};
-use crate::pack::{PackSpec, update_resource_pack, write_resource_pack};
+use crate::pack::{PackSpec, pack_file_name, update_resource_pack, write_resource_pack};
 use crate::providers::{Translator, parse_translations, validate_translation};
 use crate::settings::{LibraryMode, Settings};
 use crate::text::{
@@ -169,14 +169,14 @@ struct NamespaceData {
 }
 
 pub fn run_job(
-    settings: Settings,
+    mut settings: Settings,
     mods: Vec<ModEntry>,
     tx: Sender<Event>,
     cancel: Arc<AtomicBool>,
 ) {
     // Паника в рабочем потоке не должна оставлять кнопку «Отмена» в вечном ожидании.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_job_inner(&settings, &mods, &tx, &cancel)
+        run_job_inner(&mut settings, &mods, &tx, &cancel)
     }))
     .unwrap_or_else(|_| {
         Err(anyhow::anyhow!(
@@ -280,7 +280,7 @@ fn flush_library(
 }
 
 fn run_job_inner(
-    settings: &Settings,
+    settings: &mut Settings,
     mods: &[ModEntry],
     tx: &Sender<Event>,
     cancel: &AtomicBool,
@@ -1033,6 +1033,7 @@ fn run_job_inner(
         );
         path
     } else {
+        let target_path = out_dir.join(format!("{}.zip", pack_file_name(&pack_name)));
         let path = write_resource_pack(
             &out_dir,
             &PackSpec {
@@ -1042,6 +1043,18 @@ fn run_job_inner(
                 namespaces: &out,
             },
         )?;
+        // Удаляем ресурспак прошлого запуска, если имя пака или папка вывода сменились.
+        // Иначе старые zip с прошлыми названиями остаются в папке: пользователь переводит
+        // ещё моды, ждёт обновления имени, а видит старый файл с прежним названием.
+        if let Some(prev) = &settings.last_pack_path {
+            let same_dir = prev.parent().map(|p| p == out_dir.as_path()).unwrap_or(false);
+            if prev != &target_path && same_dir {
+                let _ = std::fs::remove_file(prev);
+                let _ = std::fs::remove_file(prev.with_extension("zip.bak"));
+                let _ = std::fs::remove_file(prev.with_extension("zip.tmp"));
+            }
+        }
+        settings.last_pack_path = Some(target_path);
         log(
             tx,
             format!(

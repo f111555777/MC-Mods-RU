@@ -1,0 +1,1310 @@
+//! Пайплайн перевода: сбор строк, батчи, кэш, сборка ресурспака.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::library::{self, Library, Origin};
+use crate::model::{ModEntry, Progress};
+use crate::pack::{PackSpec, update_resource_pack, write_resource_pack};
+use crate::providers::{Translator, parse_translations, validate_translation};
+use crate::settings::{LibraryMode, Settings};
+use crate::text::{
+    is_mostly_code, needs_translation, protect, restore, strip_tokens, tokens_balanced,
+};
+
+pub const PROMPT_VERSION: &str = "v2";
+
+#[derive(Debug)]
+pub enum Event {
+    Log(String),
+    Progress(Progress),
+    Done(Outcome),
+    Failed(String),
+    Cancelled,
+    Models(Vec<String>),
+    ScanDoneGeneration(crate::model::ScanReport, u64),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TranslationReportEntry {
+    pub namespace: String,
+    pub key: String,
+    pub mod_name: String,
+    pub source: String,
+    pub reason: String,
+}
+
+#[derive(Debug)]
+pub struct Outcome {
+    pub pack_path: PathBuf,
+    pub translated: usize,
+    pub cached: usize,
+    pub library_hits: usize,
+    pub manual_back: usize,
+    pub skipped: usize,
+    pub total: usize,
+    pub untranslated: usize,
+    pub missing: usize,
+    pub broken: usize,
+    pub empty: usize,
+    pub report_path: Option<PathBuf>,
+}
+
+/// Кэш переводов: «модель + глоссарий + исходная строка» -> перевод.
+#[derive(Default, Serialize, Deserialize)]
+struct CacheFile {
+    entries: HashMap<String, String>,
+}
+
+pub struct Cache {
+    path: PathBuf,
+    entries: HashMap<String, String>,
+    dirty: bool,
+    model_salt: String,
+}
+
+impl Cache {
+    pub fn open(model: &str, glossary: &str) -> Self {
+        let path = crate::settings::data_dir().join("translations.json");
+        let entries = std::fs::read(&path)
+            .ok()
+            .filter(|bytes| bytes.len() <= 64 * 1024 * 1024)
+            .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok())
+            .map(|c| c.entries)
+            .unwrap_or_else(|| {
+                // Повреждённый или слишком большой кэш не считается пустым молча:
+                // сохраняем резервный файл для восстановления вручную.
+                if path.exists() {
+                    let backup = path.with_extension("json.bad");
+                    let _ = std::fs::copy(&path, backup);
+                }
+                HashMap::new()
+            });
+        Self {
+            path,
+            entries,
+            dirty: false,
+            model_salt: cache_salt(model, glossary),
+        }
+    }
+
+    fn key(&self, text: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.model_salt.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(text.as_bytes());
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    pub fn get(&self, text: &str) -> Option<&String> {
+        self.entries.get(&self.key(text))
+    }
+
+    /// Старые версии кэша могли сохранить отказ модели или перевод без части
+    /// плейсхолдеров — такие записи не отдаём, строку переведём заново.
+    pub fn get_valid(&self, text: &str) -> Option<&String> {
+        self.get(text)
+            .filter(|value| tokens_balanced(text, value) && validate_translation(text, value))
+    }
+
+    pub fn put(&mut self, text: &str, translation: &str) {
+        let key = self.key(text);
+        if self.entries.get(&key).map(|v| v.as_str()) != Some(translation) {
+            self.entries.insert(key, translation.to_string());
+            self.dirty = true;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn flush(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        if let Some(dir) = self.path.parent() {
+            if std::fs::create_dir_all(dir).is_err() {
+                return;
+            }
+        }
+        let file = CacheFile {
+            entries: self.entries.clone(),
+        };
+        let Ok(text) = serde_json::to_string(&file) else {
+            return;
+        };
+        let tmp = self.path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_err() {
+            return;
+        }
+        if self.path.exists() {
+            let backup = self.path.with_extension("json.bak");
+            let _ = std::fs::copy(&self.path, backup);
+        }
+        if std::fs::rename(&tmp, &self.path).is_ok() {
+            self.dirty = false;
+        }
+    }
+}
+
+fn cache_salt(model: &str, glossary: &str) -> String {
+    format!("{model}|{PROMPT_VERSION}|{glossary}")
+}
+
+struct NamespaceData {
+    entries: BTreeMap<String, String>,
+    existing: BTreeMap<String, String>,
+}
+
+pub fn run_job(
+    settings: Settings,
+    mods: Vec<ModEntry>,
+    tx: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+) {
+    // Паника в рабочем потоке не должна оставлять кнопку «Отмена» в вечном ожидании.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_job_inner(&settings, &mods, &tx, &cancel)
+    }))
+    .unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "внутренняя ошибка (паника) — смотрите консоль, кэш сохранён"
+        ))
+    });
+    match result {
+        Ok(Some(outcome)) => {
+            let _ = tx.send(Event::Done(outcome));
+        }
+        Ok(None) => {
+            let _ = tx.send(Event::Cancelled);
+        }
+        Err(err) => {
+            let _ = tx.send(Event::Failed(format!("{err:#}")));
+        }
+    }
+}
+
+fn log(tx: &Sender<Event>, message: impl Into<String>) {
+    let _ = tx.send(Event::Log(message.into()));
+}
+
+fn glossary_hash(glossary: &str) -> Option<String> {
+    if glossary.trim().is_empty() {
+        None
+    } else {
+        Some(library::sha256_hex(glossary.as_bytes()))
+    }
+}
+
+enum HitKind {
+    Library,
+    Cache,
+}
+
+fn resolve_translation(
+    library: Option<&Library>,
+    cache: &Cache,
+    source: &str,
+    mod_id: Option<&str>,
+    namespace: Option<&str>,
+    key: Option<&str>,
+    mode: LibraryMode,
+) -> Option<(HitKind, String)> {
+    if let Some(library) = library {
+        if let Some(entry) =
+            library.lookup_valid(source, mod_id, namespace, key, mode)
+        {
+            return Some((HitKind::Library, entry.target_text));
+        }
+    }
+    if let Some(value) = cache.get_valid(source) {
+        return Some((HitKind::Cache, value.clone()));
+    }
+    None
+}
+
+fn resolve_with_fresh(
+    fresh: &HashMap<String, String>,
+    library: Option<&Library>,
+    cache: &Cache,
+    source: &str,
+    mod_id: Option<&str>,
+    namespace: Option<&str>,
+    key: Option<&str>,
+    mode: LibraryMode,
+) -> Option<String> {
+    if let Some(value) = fresh.get(source) {
+        return Some(value.clone());
+    }
+    resolve_translation(library, cache, source, mod_id, namespace, key, mode)
+        .map(|(_, value)| value)
+}
+
+fn flush_library(
+    library: Option<&mut Library>,
+    pending: &mut Vec<library::GlobalInput>,
+    tx: &Sender<Event>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    if let Some(library) = library {
+        match library.put_global_batch(pending) {
+            Ok((written, skipped, rejected)) => {
+                if written > 0 || rejected > 0 {
+                    log(
+                        tx,
+                        format!(
+                            "Библиотека: записано {} · пропущено {} · отброшено {}",
+                            written, skipped, rejected
+                        ),
+                    );
+                }
+            }
+            Err(err) => log(tx, format!("Не удалось записать библиотеку: {err:#}")),
+        }
+    }
+    pending.clear();
+}
+
+fn run_job_inner(
+    settings: &Settings,
+    mods: &[ModEntry],
+    tx: &Sender<Event>,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Option<Outcome>> {
+    let model = settings.model().to_string();
+    if model.is_empty() {
+        anyhow::bail!("в настройках не указана модель");
+    }
+
+    // Куда писать пак — считаем заранее, чтобы проверить пути до перевода.
+    let direct_dir = if settings.install_to_game {
+        let root_resourcepacks = (!settings.instance_root.trim().is_empty())
+            .then(|| PathBuf::from(settings.instance_root.trim()).join("resourcepacks"))
+            .filter(|path| path.is_dir() || settings.instance_root.trim() != "");
+        root_resourcepacks.or_else(|| crate::game::resourcepacks_dir(&settings.mods_dir))
+    } else {
+        None
+    };
+    let out_dir = direct_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&settings.out_dir));
+
+    // Preflight: минуты перевода не должны заканчиваться ошибкой пути.
+    if let Some(target) = settings.pack_path() {
+        let file = std::fs::File::open(&target).with_context(|| {
+            format!(
+                "готовый ресурспак не открывается: {} — проверьте путь в настройках",
+                target.display()
+            )
+        })?;
+        zip::ZipArchive::new(file).with_context(|| {
+            format!(
+                "готовый ресурспак повреждён или это не zip: {}",
+                target.display()
+            )
+        })?;
+    }
+    std::fs::create_dir_all(&out_dir)
+        .with_context(|| format!("не удалось создать папку {}", out_dir.display()))?;
+
+    // 1. Собираем namespace -> строки (source), объединяя моды с общим namespace.
+    let mut namespaces: BTreeMap<String, NamespaceData> = BTreeMap::new();
+    for m in mods {
+        if !m.selected || m.error.is_some() {
+            continue;
+        }
+        for ns in &m.namespaces {
+            let slot = namespaces
+                .entry(ns.namespace.clone())
+                .or_insert_with(|| NamespaceData {
+                    entries: BTreeMap::new(),
+                    existing: BTreeMap::new(),
+                });
+            for (k, v) in &ns.entries {
+                slot.entries.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &ns.existing {
+                slot.existing.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if namespaces.is_empty() {
+        anyhow::bail!("не выбрано ни одного мода с локализацией");
+    }
+
+    // 2. Что нужно перевести.
+    let glossary = read_glossary(&settings.glossary_path);
+    let mut cache = Cache::open(&model, &glossary);
+    log(
+        tx,
+        format!("Кэш переводов: {} строк · модель: {model}", cache.len()),
+    );
+
+    let library_path = library::resolve_path(settings);
+    let mut library: Option<Library> = if settings.library_enabled {
+        match Library::open(&library_path) {
+            Ok(lib) => {
+                if let Ok(stats) = lib.stats() {
+                    log(
+                        tx,
+                        format!(
+                            "Библиотека: {} строк ({} global / {} mod) · {}",
+                            stats.total, stats.global, stats.mod_entries,
+                            stats.path.display()
+                        ),
+                    );
+                }
+                Some(lib)
+            }
+            Err(err) => {
+                log(
+                    tx,
+                    format!("Библиотека недоступна, продолжаю без неё: {err:#}"),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if settings.library_migrate_legacy {
+        if let Some(library) = library.as_mut() {
+            let cache_path = crate::settings::data_dir().join("cache").join("translations.json");
+            let mut sources: Vec<String> = namespaces
+                .values()
+                .flat_map(|data| data.entries.keys().cloned())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            sources.sort();
+            match library.migrate_legacy_cache(
+                &cache_path,
+                &sources,
+                &model,
+                &glossary,
+                PROMPT_VERSION,
+            ) {
+                Ok(report)
+                    if report.imported > 0
+                        || report.rejected > 0
+                        || report.not_found > 0 =>
+                {
+                    log(
+                        tx,
+                        format!(
+                            "Миграция старого кэша: импортировано {} · уже было {} · не найдено {} · отброшено {}",
+                            report.imported, report.skipped_existing, report.not_found, report.rejected
+                        ),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => log(tx, format!("Миграция старого кэша пропущена: {err:#}")),
+            }
+        }
+    }
+
+    if settings.library_harvest {
+        if let Some(library) = library.as_mut() {
+            let mut harvested = 0usize;
+            for mod_entry in mods.iter().filter(|m| m.selected && m.error.is_none()) {
+                for ns in &mod_entry.namespaces {
+                    if ns.mod_existing.is_empty() {
+                        continue;
+                    }
+                    let pairs: Vec<(String, String, String)> = ns
+                        .entries
+                        .iter()
+                        .filter_map(|(key, source)| {
+                            ns.mod_existing
+                                .get(key)
+                                .map(|target| (key.clone(), source.clone(), target.clone()))
+                        })
+                        .collect();
+                    match library.harvest_mod(
+                        &mod_entry.mod_id,
+                        &mod_entry.name,
+                        &ns.namespace,
+                        &pairs,
+                        Origin::Mod,
+                    ) {
+                        Ok((written, skipped, rejected)) => {
+                            harvested += written;
+                            if rejected > 0 {
+                                log(
+                                    tx,
+                                    format!(
+                                        "Harvest {}: отброшено {} записей",
+                                        mod_entry.mod_id, rejected
+                                    ),
+                                );
+                            }
+                            let _ = skipped;
+                        }
+                        Err(err) => log(
+                            tx,
+                            format!("Harvest {} пропущен: {err:#}", mod_entry.mod_id),
+                        ),
+                    }
+                }
+            }
+            if harvested > 0 {
+                log(tx, format!("Засевали библиотеку из ru_ru: {harvested} строк"));
+            }
+
+            // Pack-значения тоже засеваем, но только когда ключ однозначно
+            // относится к одному моду: в combined-паке иначе непонятно, чья правка.
+            if let Some(pack_path) = settings.pack_path() {
+                if let Ok(pack) = crate::packsource::load(&pack_path) {
+                    let mut key_sources: HashMap<(String, String), Vec<(String, String, String)>> =
+                        HashMap::new();
+                    for mod_entry in mods.iter().filter(|m| m.selected && m.error.is_none()) {
+                        for ns in &mod_entry.namespaces {
+                            for (key, source) in &ns.entries {
+                                key_sources
+                                    .entry((ns.namespace.clone(), key.clone()))
+                                    .or_default()
+                                    .push((
+                                        mod_entry.mod_id.clone(),
+                                        mod_entry.name.clone(),
+                                        source.clone(),
+                                    ));
+                            }
+                        }
+                    }
+                    let mut pack_harvested = 0usize;
+                    for (namespace, values) in &pack {
+                        for (key, value) in values {
+                            let Some(locations) =
+                                key_sources.get(&(namespace.clone(), key.clone()))
+                            else {
+                                continue;
+                            };
+                            if locations.len() != 1 {
+                                continue;
+                            }
+                            let (mod_id, mod_name, source) = &locations[0];
+                            if value.trim().is_empty() || value == source {
+                                continue;
+                            }
+                            let pairs = [(
+                                key.clone(),
+                                source.clone(),
+                                value.clone(),
+                            )];
+                            match library.harvest_mod(
+                                mod_id,
+                                mod_name,
+                                namespace,
+                                &pairs,
+                                Origin::Pack,
+                            ) {
+                                Ok((written, _, rejected)) => {
+                                    pack_harvested += written;
+                                    if rejected > 0 {
+                                        log(
+                                            tx,
+                                            format!(
+                                                "Harvest pack {}: отброшено {} записей",
+                                                namespace, rejected
+                                            ),
+                                        );
+                                    }
+                                }
+                                Err(err) => log(
+                                    tx,
+                                    format!("Harvest pack {namespace} пропущен: {err:#}"),
+                                ),
+                            }
+                        }
+                    }
+                    if pack_harvested > 0 {
+                        log(
+                            tx,
+                            format!("Засевали библиотеку из пакета: {pack_harvested} строк"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut queue: Vec<String> = Vec::new();
+    let mut source_locations: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+    let mut namespace_mods: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut key_sources: HashMap<(String, String), Vec<(String, String, String)>> = HashMap::new();
+    let mut skipped = 0usize;
+    let mut already = 0usize;
+    let mut existing_count = 0usize;
+    let mut library_hits = 0usize;
+    let mut cache_hits = 0usize;
+    let mut seen: HashSet<String> = HashSet::new();
+    for mod_entry in mods {
+        if !mod_entry.selected || mod_entry.error.is_some() {
+            continue;
+        }
+        for ns in &mod_entry.namespaces {
+            namespace_mods
+                .entry(ns.namespace.clone())
+                .or_default()
+                .insert(mod_entry.mod_id.clone());
+            for (key, src) in &ns.entries {
+                source_locations.entry(src.clone()).or_default().push((
+                    ns.namespace.clone(),
+                    key.clone(),
+                    mod_entry.name.clone(),
+                ));
+                key_sources
+                    .entry((ns.namespace.clone(), key.clone()))
+                    .or_default()
+                    .push((
+                        mod_entry.mod_id.clone(),
+                        mod_entry.name.clone(),
+                        src.clone(),
+                    ));
+            }
+        }
+    }
+
+    for (ns, data) in &namespaces {
+        let mod_id = namespace_mods
+            .get(ns)
+            .and_then(|mods| if mods.len() == 1 { mods.iter().next().cloned() } else { None });
+        for (key, src) in &data.entries {
+            if data.existing.contains_key(key) {
+                existing_count += 1;
+                already += 1;
+                continue;
+            }
+            if !needs_translation(src, settings.skip_non_latin)
+                || is_mostly_code(&strip_tokens(src))
+            {
+                skipped += 1;
+                continue;
+            }
+            match resolve_translation(
+                library.as_ref(),
+                &cache,
+                src,
+                mod_id.as_deref(),
+                Some(ns.as_str()),
+                Some(key.as_str()),
+                settings.library_mode,
+            ) {
+                Some((HitKind::Library, _)) => {
+                    library_hits += 1;
+                    already += 1;
+                }
+                Some((HitKind::Cache, _)) => {
+                    cache_hits += 1;
+                    already += 1;
+                }
+                None => {
+                    if seen.insert(src.clone()) {
+                        queue.push(src.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut total = queue.len();
+    if let Some(limit) = settings.max_strings {
+        if total > limit {
+            queue.truncate(limit);
+            total = queue.len();
+            log(
+                tx,
+                format!("Ограничение отладки: перевожу только {total} строк"),
+            );
+        }
+    }
+
+    log(
+        tx,
+        format!(
+            "Строк всего: {} · уже есть: {} (из мода/пака {}, библиотека {}, кэш {}) · к переводу: {} · пропущено: {}",
+            namespaces.values().map(|d| d.entries.len()).sum::<usize>(),
+            already,
+            existing_count,
+            library_hits,
+            cache_hits,
+            total,
+            skipped
+        ),
+    );
+
+    let mut translated_now = 0usize;
+    let mut fresh: HashMap<String, String> = HashMap::new();
+    let mut pending_library: Vec<library::GlobalInput> = Vec::new();
+    let mut manual_back = 0usize;
+    let mut untranslated = 0usize;
+    let mut missing = 0usize;
+    let mut broken = 0usize;
+    let mut empty = 0usize;
+    let mut report_entries: Vec<TranslationReportEntry> = Vec::new();
+    if total > 0 {
+        let translator = Translator::new(settings, &glossary);
+        log(tx, format!("Провайдер: {}", translator.describe()));
+
+        let mut progress = Progress {
+            total,
+            done: 0,
+            label: String::from("подготовка"),
+            started: Some(std::time::Instant::now()),
+            progress_dir: settings.progress_dir.clone(),
+        };
+        let _ = tx.send(Event::Progress(progress.clone()));
+        let _ = progress.save();
+
+        let batches = make_batches(&queue, settings.batch_size.max(1), 4200);
+        let mut retry_requests = 0usize;
+        let mut recovered = 0usize;
+        let mut lost = 0usize;
+
+        for (batch_index, batch) in batches.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                cache.flush();
+                flush_library(library.as_mut(), &mut pending_library, tx);
+                return Ok(None);
+            }
+
+            let texts: Vec<String> = batch.iter().map(|i| queue[*i].clone()).collect();
+            let protected: Vec<(String, Vec<String>)> = texts.iter().map(|t| protect(t)).collect();
+            let payload: Vec<String> = protected.iter().map(|p| p.0.clone()).collect();
+            let prompt = build_prompt(&payload);
+            let schema = response_schema(payload.len());
+
+            let mut completed = None;
+            for attempt in 0..=2 {
+                if cancel.load(Ordering::Relaxed) {
+                    cache.flush();
+                    flush_library(library.as_mut(), &mut pending_library, tx);
+                    return Ok(None);
+                }
+                match translator.complete(&prompt, Some(&schema)) {
+                    Ok(raw) => {
+                        completed = Some(raw);
+                        break;
+                    }
+                    Err(err) => {
+                        cache.flush();
+                        flush_library(library.as_mut(), &mut pending_library, tx);
+                        log(tx, format!("Ошибка запроса: {err:#}"));
+                        let api = err.downcast_ref::<crate::providers::ApiError>();
+                        // 401/404 и прочие 4xx повтором не лечатся, 429 — лечится.
+                        let fatal =
+                            api.is_some_and(|e| (400..500).contains(&e.status) && e.status != 429);
+                        if fatal || attempt == 2 {
+                            break;
+                        }
+                        let delay = api.and_then(|e| e.retry_after).unwrap_or(2u64 << attempt);
+                        log(tx, format!("Повтор через {delay} с"));
+                        std::thread::sleep(std::time::Duration::from_secs(delay.min(60)));
+                    }
+                }
+            }
+
+            match completed {
+                Some(raw) => {
+                    let parsed = parse_translations(&raw, &payload);
+                    let mut resolved: Vec<Option<String>> = Vec::with_capacity(batch.len());
+                    let mut reasons: Vec<Miss> = Vec::with_capacity(batch.len());
+                    for (position, slot) in parsed.into_iter().enumerate() {
+                        match judge(slot, &queue[batch[position]], &protected[position].1) {
+                            Ok(value) => {
+                                resolved.push(Some(value));
+                                reasons.push(Miss::Absent);
+                            }
+                            Err(kind) => {
+                                resolved.push(None);
+                                reasons.push(kind);
+                            }
+                        }
+                    }
+
+                    if resolved.iter().any(Option::is_none) {
+                        let count =
+                            |kind: Miss| reasons.iter().filter(|reason| **reason == kind).count();
+                        log(
+                            tx,
+                            format!(
+                                "Частичный ответ: {}/{} строк (нет в ответе: {}, битые маркеры: {}, пусто: {}, осталось английским: {}) — дозапрашиваю",
+                                resolved.iter().filter(|slot| slot.is_some()).count(),
+                                batch.len(),
+                                count(Miss::Absent),
+                                count(Miss::Broken),
+                                count(Miss::Empty),
+                                count(Miss::Untranslated),
+                            ),
+                        );
+
+                        // Один запрос на все недостающие строки вместо N отдельных.
+                        let pending: Vec<usize> = resolved
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, slot)| slot.is_none())
+                            .map(|(position, _)| position)
+                            .collect();
+                        let retry_sources: Vec<String> =
+                            pending.iter().map(|i| queue[batch[*i]].clone()).collect();
+                        retry_requests += 1;
+                        let second = request_many(&translator, &retry_sources);
+                        for (position, result) in pending.iter().copied().zip(second) {
+                            match result {
+                                Ok(value) => {
+                                    resolved[position] = Some(value);
+                                    recovered += 1;
+                                }
+                                Err(kind) => reasons[position] = kind,
+                            }
+                        }
+
+                        // По одной добиваем только то, что модель реально потеряла.
+                        // Строки, которые она намеренно оставила английскими
+                        // (бренды, ники), повторно не гоняем.
+                        let left: Vec<usize> = resolved
+                            .iter()
+                            .enumerate()
+                            .filter(|(position, slot)| {
+                                slot.is_none() && reasons[*position] != Miss::Untranslated
+                            })
+                            .map(|(position, _)| position)
+                            .collect();
+                        if !left.is_empty() {
+                            log(
+                                tx,
+                                format!(
+                                    "Дозапрос не помог для {} строк — пробую по одной",
+                                    left.len()
+                                ),
+                            );
+                            for position in left {
+                                if cancel.load(Ordering::Relaxed) {
+                                    cache.flush();
+                                    flush_library(library.as_mut(), &mut pending_library, tx);
+                                    return Ok(None);
+                                }
+                                let source = queue[batch[position]].clone();
+                                retry_requests += 1;
+                                let one = request_many(&translator, std::slice::from_ref(&source));
+                                if let Some(Ok(value)) = one.into_iter().next() {
+                                    resolved[position] = Some(value);
+                                    recovered += 1;
+                                }
+                            }
+                        }
+                    }
+
+                    for (position, slot) in resolved.into_iter().enumerate() {
+                        let source = &queue[batch[position]];
+                        match slot {
+                            Some(value) => {
+                                cache.put(source, &value);
+                                fresh.insert(source.clone(), value.clone());
+                                pending_library.push(library::GlobalInput {
+                                    source: source.clone(),
+                                    target: value,
+                                    origin: Origin::Model,
+                                    model: Some(model.clone()),
+                                    prompt_version: Some(PROMPT_VERSION.to_string()),
+                                    glossary_hash: glossary_hash(&glossary),
+                                });
+                                if pending_library.len() >= 256 {
+                                    flush_library(
+                                        library.as_mut(),
+                                        &mut pending_library,
+                                        tx,
+                                    );
+                                }
+                                translated_now += 1;
+                            }
+                            None => {
+                                lost += 1;
+                                let reason = reasons[position];
+                                match reason {
+                                    Miss::Untranslated => untranslated += 1,
+                                    Miss::Absent => missing += 1,
+                                    Miss::Broken => broken += 1,
+                                    Miss::Empty => empty += 1,
+                                }
+                                if let Some(locations) = source_locations.get(source) {
+                                    for (namespace, key, mod_name) in locations {
+                                        report_entries.push(TranslationReportEntry {
+                                            namespace: namespace.clone(),
+                                            key: key.clone(),
+                                            mod_name: mod_name.clone(),
+                                            source: source.clone(),
+                                            reason: miss_label(reason).to_string(),
+                                        });
+                                    }
+                                }
+                                log(
+                                    tx,
+                                    format!(
+                                        "Строка осталась без перевода ({}): {}",
+                                        miss_label(reason),
+                                        short(source)
+                                    ),
+                                );
+                            }
+                        }
+                        progress.done += 1;
+                    }
+                }
+                None => {
+                    // Батч не удался: строки уходят в отчёт, остальные моды переводим дальше.
+                    log(
+                        tx,
+                        format!(
+                            "Батч из {} строк пропущен из-за ошибок запроса",
+                            batch.len()
+                        ),
+                    );
+                    for index in batch {
+                        lost += 1;
+                        missing += 1;
+                        progress.done += 1;
+                        let source = &queue[*index];
+                        if let Some(locations) = source_locations.get(source) {
+                            for (namespace, key, mod_name) in locations {
+                                report_entries.push(TranslationReportEntry {
+                                    namespace: namespace.clone(),
+                                    key: key.clone(),
+                                    mod_name: mod_name.clone(),
+                                    source: source.clone(),
+                                    reason: "ошибка запроса".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            progress.label = batch
+                .first()
+                .and_then(|i| queue.get(*i))
+                .map(|t| short(t))
+                .unwrap_or_default();
+            let _ = tx.send(Event::Progress(progress.clone()));
+            let _ = progress.save();
+            if batch_index % 5 == 4 {
+                cache.flush();
+                flush_library(library.as_mut(), &mut pending_library, tx);
+            }
+        }
+
+        if retry_requests > 0 {
+            log(
+                tx,
+                format!(
+                    "Дозапросы: {retry_requests} · добрано строк: {recovered} · осталось без перевода: {lost}"
+                ),
+            );
+        }
+        cache.flush();
+        flush_library(library.as_mut(), &mut pending_library, tx);
+    }
+
+    // 3. Собираем итоговые локализации.
+    let pack_name = if settings.auto_pack_name || settings.pack_name.trim().is_empty() {
+        crate::model::suggested_pack_name(mods)
+    } else {
+        settings.pack_name.trim().to_string()
+    };
+    // Правки, сделанные руками в прошлом паке, должны пережить пересборку:
+    // значение, отличающееся от свежего перевода, считаем ручной правкой.
+    let previous = if settings.pack_path().is_none() {
+        crate::packsource::load(
+            &out_dir.join(format!("{}.zip", crate::pack::pack_file_name(&pack_name))),
+        )
+        .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    // В пак попадает только перевод: английский исходник перекрыл бы ru_ru.json мода.
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (ns, data) in &namespaces {
+        let mod_id = namespace_mods
+            .get(ns)
+            .and_then(|mods| if mods.len() == 1 { mods.iter().next().cloned() } else { None });
+        let mut slot: BTreeMap<String, String> = BTreeMap::new();
+        for (key, src) in &data.entries {
+            let generated = if let Some(existing) = data.existing.get(key) {
+                Some(existing.clone())
+            } else {
+                resolve_with_fresh(
+                    &fresh,
+                    library.as_ref(),
+                    &cache,
+                    src,
+                    mod_id.as_deref(),
+                    Some(ns.as_str()),
+                    Some(key.as_str()),
+                    settings.library_mode,
+                )
+            };
+            let manual = previous.get(ns).and_then(|m| m.get(key));
+            let (value, manual_override) = match generated {
+                Some(value) => match manual {
+                    Some(manual) if *manual != value => (manual.clone(), Some(manual.clone())),
+                    _ => (value, None),
+                },
+                None => match manual {
+                    Some(manual) => (manual.clone(), Some(manual.clone())),
+                    None => continue,
+                },
+            };
+            let write_manual = manual_override.is_some()
+                && key_sources
+                    .get(&(ns.clone(), key.clone()))
+                    .is_some_and(|locations| locations.len() == 1)
+                && library.is_some();
+            if let Some(target) = manual_override {
+                if write_manual {
+                    if let Some(locations) = key_sources.get(&(ns.clone(), key.clone())) {
+                        let (_, _, source) = &locations[0];
+                        let inputs = [library::GlobalInput {
+                            source: source.clone(),
+                            target: target.clone(),
+                            origin: Origin::Manual,
+                            model: None,
+                            prompt_version: None,
+                            glossary_hash: glossary_hash(&glossary),
+                        }];
+                        if let Some(library) = library.as_mut() {
+                            match library.put_global_batch(&inputs) {
+                                Ok((written, _, rejected)) => {
+                                    if written > 0 {
+                                        manual_back += 1;
+                                    }
+                                    if rejected > 0 {
+                                        log(
+                                            tx,
+                                            format!(
+                                                "Ручная правка не записана в библиотеку (отброшено {rejected}): {}",
+                                                short(source)
+                                            ),
+                                        );
+                                    }
+                                }
+                                Err(err) => log(
+                                    tx,
+                                    format!("Не удалось записать ручную правку: {err:#}"),
+                                ),
+                            }
+                        }
+                    }
+                    fresh.insert(src.clone(), target);
+                }
+            }
+            slot.insert(key.clone(), value);
+        }
+        if !slot.is_empty() {
+            out.insert(ns.clone(), slot);
+        }
+    }
+
+    let pack_path = if let Some(target) = settings.pack_path() {
+        let path =
+            update_resource_pack(&target, &out, crate::pack::format_for(settings.pack_format))?;
+        log(
+            tx,
+            format!(
+                "Дописан в готовый ресурспак: {} · namespace: {} · строк: {}",
+                path.display(),
+                out.len(),
+                out.values().map(|m| m.len()).sum::<usize>()
+            ),
+        );
+        path
+    } else {
+        let path = write_resource_pack(
+            &out_dir,
+            &PackSpec {
+                name: &pack_name,
+                pack_format: settings.pack_format,
+                description: "Русификация модов (mcmod-ru)",
+                namespaces: &out,
+            },
+        )?;
+        log(
+            tx,
+            format!(
+                "Ресурспак собран: {} · namespace: {} · строк: {}",
+                path.display(),
+                out.len(),
+                out.values().map(|m| m.len()).sum::<usize>()
+            ),
+        );
+        path
+    };
+
+    if settings.enable_resourcepack {
+        if let Some(root) = (!settings.instance_root.trim().is_empty())
+            .then(|| PathBuf::from(settings.instance_root.trim()))
+        {
+            let options = root.join("options.txt");
+            // options.txt содержит только имена паков из resourcepacks: включать
+            // туда пак, лежащий в другой папке, бессмысленно.
+            if pack_path.parent() != Some(root.join("resourcepacks").as_path()) {
+                log(
+                    tx,
+                    format!(
+                        "Пак лежит вне {} — в options.txt не включаю",
+                        root.join("resourcepacks").display()
+                    ),
+                );
+            } else {
+                match crate::game::enable_resourcepack(&root, &pack_path) {
+                    Ok(()) => log(tx, format!("Ресурспак включён в {}", options.display())),
+                    Err(err) => log(
+                        tx,
+                        format!("Не удалось включить ресурспак в options.txt: {err:#}"),
+                    ),
+                }
+            }
+        }
+    }
+
+    let report_path = if report_entries.is_empty() {
+        None
+    } else {
+        let path = pack_path.with_file_name(format!(
+            "{}.translation-report.json",
+            pack_path.file_stem().unwrap_or_default().to_string_lossy()
+        ));
+        let report = serde_json::json!({
+            "pack": pack_path,
+            "entries": report_entries,
+        });
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => match std::fs::write(&path, text) {
+                Ok(()) => {
+                    log(tx, format!("Отчёт о пропусках: {}", path.display()));
+                    Some(path)
+                }
+                Err(err) => {
+                    log(
+                        tx,
+                        format!("Не удалось сохранить отчёт о пропусках: {err:#}"),
+                    );
+                    None
+                }
+            },
+            Err(err) => {
+                log(tx, format!("Не удалось создать отчёт о пропусках: {err:#}"));
+                None
+            }
+        }
+    };
+
+    if settings.pack_path().is_none() && settings.install_to_game {
+        if direct_dir.is_some() {
+            log(
+                tx,
+                "Записан прямо в resourcepacks игры — включите его в Настройках → Наборы ресурсов"
+                    .to_string(),
+            );
+        } else {
+            log(
+                tx,
+                format!(
+                    "Папка игры рядом с mods не найдена — пак сохранён в {}. Скопируйте его в resourcepacks вручную.",
+                    out_dir.display()
+                ),
+            );
+        }
+    }
+
+    flush_library(library.as_mut(), &mut pending_library, tx);
+    if let Some(library) = library.as_ref() {
+        if let Ok(stats) = library.stats() {
+            log(
+                tx,
+                format!(
+                    "Библиотека в конце: {} строк ({} global / {} mod, проверенных {})",
+                    stats.total, stats.global, stats.mod_entries, stats.reviewed
+                ),
+            );
+        }
+    }
+    cache.flush();
+
+    Ok(Some(Outcome {
+        pack_path,
+        translated: translated_now,
+        cached: cache_hits,
+        library_hits,
+        manual_back,
+        skipped,
+        total,
+        untranslated,
+        missing,
+        broken,
+        empty,
+        report_path,
+    }))
+}
+
+/// Кэш для текущих настроек — скан использует его, чтобы не обещать
+/// «к переводу» строки, которые уже лежат в кэше.
+pub fn open_cache(settings: &Settings) -> Cache {
+    Cache::open(settings.model(), &read_glossary(&settings.glossary_path))
+}
+
+fn miss_label(reason: Miss) -> &'static str {
+    match reason {
+        Miss::Absent => "нет в ответе",
+        Miss::Broken => "битые маркеры",
+        Miss::Empty => "пустой ответ",
+        Miss::Untranslated => "осталось на исходном языке",
+    }
+}
+
+fn short(text: &str) -> String {
+    let short: String = text.chars().take(48).collect();
+    if text.chars().count() > 48 {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+fn read_glossary(path: &str) -> String {
+    if path.trim().is_empty() {
+        return String::new();
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .take(150)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn make_batches(queue: &[String], batch_size: usize, char_budget: usize) -> Vec<Vec<usize>> {
+    let mut batches = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_chars = 0usize;
+    for (idx, text) in queue.iter().enumerate() {
+        let len = text.chars().count();
+        if !current.is_empty() && (current.len() >= batch_size || current_chars + len > char_budget)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+        current.push(idx);
+        current_chars += len;
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+fn build_prompt(strings: &[String]) -> String {
+    let mut map = serde_json::Map::new();
+    for (index, text) in strings.iter().enumerate() {
+        map.insert(index.to_string(), serde_json::Value::String(text.clone()));
+    }
+    let payload =
+        serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".into());
+    format!(
+        "Переведи на русский значения этого JSON-объекта. Ключи — номера строк, их не трогай. \
+         Это строки интерфейса модов Minecraft. Верни JSON-объект с теми же ключами и русскими значениями.\n\n{payload}"
+    )
+}
+
+/// Почему строка не получила перевод.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Miss {
+    /// Модель не вернула ключ.
+    Absent,
+    /// Перевод потерял или выдумал маркеры `[[n]]`.
+    Broken,
+    /// Пустое значение.
+    Empty,
+    /// Модель вернула исходник без перевода.
+    Untranslated,
+}
+
+/// Проверяет один ответ модели: маркеры, пустоту и качество перевода.
+fn judge(slot: Option<String>, source: &str, tokens: &[String]) -> Result<String, Miss> {
+    let text = slot.ok_or(Miss::Absent)?;
+    let restored = restore(&text, tokens).ok_or(Miss::Broken)?;
+    if restored.trim().is_empty() {
+        return Err(Miss::Empty);
+    }
+    if !tokens_balanced(source, &restored) {
+        return Err(Miss::Broken);
+    }
+    if !validate_translation(source, &restored) {
+        return Err(Miss::Untranslated);
+    }
+    Ok(restored)
+}
+
+/// Переводит набор строк одним запросом. Возвращает результат для каждой строки.
+fn request_many(translator: &Translator, sources: &[String]) -> Vec<Result<String, Miss>> {
+    let protected: Vec<(String, Vec<String>)> = sources.iter().map(|s| protect(s)).collect();
+    let payload: Vec<String> = protected.iter().map(|p| p.0.clone()).collect();
+    let prompt = build_prompt(&payload);
+    let schema = response_schema(payload.len());
+    let Ok(raw) = translator.complete(&prompt, Some(&schema)) else {
+        return vec![Err(Miss::Absent); sources.len()];
+    };
+    let parsed = parse_translations(&raw, &payload);
+    parsed
+        .into_iter()
+        .enumerate()
+        .map(|(index, slot)| judge(slot, &sources[index], &protected[index].1))
+        .collect()
+}
+
+/// JSON-схема ответа: объект ровно с ключами `0..count`, каждый — строка.
+/// `additionalProperties: false` не даёт модели придумывать лишние ключи,
+/// поэтому она не может пропустить нужный ключ.
+fn response_schema(count: usize) -> serde_json::Value {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::with_capacity(count);
+    for index in 0..count {
+        let key = index.to_string();
+        properties.insert(key.clone(), serde_json::json!({ "type": "string" }));
+        required.push(serde_json::Value::String(key));
+    }
+    serde_json::json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_salt;
+
+    #[test]
+    fn glossary_changes_cache_identity() {
+        assert_ne!(
+            cache_salt("model", "Flux = Поток"),
+            cache_salt("model", "Flux = Энергия")
+        );
+    }
+}

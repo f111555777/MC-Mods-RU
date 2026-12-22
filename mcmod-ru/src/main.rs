@@ -1,0 +1,301 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod game;
+mod lang;
+mod library;
+mod model;
+mod pack;
+mod packsource;
+mod providers;
+mod scan;
+mod settings;
+mod text;
+mod translate;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::channel;
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    match args.first().map(String::as_str) {
+        Some("--scan") => {
+            let dir = args.get(1).cloned().unwrap_or_default();
+            let pack = flag_value(&args, "--pack");
+            let instance = flag_value(&args, "--instance");
+            cli_scan(&dir, pack.as_deref(), instance.as_deref())?;
+            return Ok(());
+        }
+        Some("--run") => {
+            let dir = args.get(1).cloned().unwrap_or_default();
+            let limit = args
+                .iter()
+                .position(|a| a == "--limit")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|v| v.parse::<usize>().ok());
+            let pack = flag_value(&args, "--pack");
+            let dry_run = args.iter().any(|arg| arg == "--dry-run");
+            let instance = flag_value(&args, "--instance");
+            cli_run(
+                &dir,
+                limit,
+                pack.as_deref(),
+                dry_run,
+                instance.as_deref(),
+                args.iter().any(|arg| arg == "--enable-resourcepack"),
+            )?;
+            return Ok(());
+        }
+        Some("--help") | Some("-h") => {
+            println!(
+                "MC Mods RU\n\n  mcmod-ru                  запустить приложение\n  mcmod-ru --scan <папка> [--pack <zip>]   показать список модов\n  mcmod-ru --run <папка> [--limit N] [--pack <zip>] [--dry-run] [--instance <root>] [--enable-resourcepack]  перевести и собрать ресурспак\n  mcmod-ru --library-stats                         показать статистику библиотеки\n  mcmod-ru --library-export <файл.jsonl>            экспортировать библиотеку\n  mcmod-ru --library-import <файл.jsonl>            импортировать библиотеку\n"
+            );
+            return Ok(());
+        }
+        Some("--library-stats") => {
+            let settings = settings::Settings::load();
+            let path = crate::library::resolve_path(&settings);
+            match crate::library::Library::open_read(&path)? {
+                Some(library) => {
+                    let stats = library.stats()?;
+                    println!("Библиотека: {}", stats.path.display());
+                    println!("Всего: {} (global: {}, mod: {}, проверенных: {})",
+                        stats.total, stats.global, stats.mod_entries, stats.reviewed);
+                    for (origin, count) in &stats.by_origin {
+                        println!("  {origin}: {count}");
+                    }
+                }
+                None => println!("Библиотека не найдена: {}", path.display()),
+            }
+            return Ok(());
+        }
+        Some("--library-export") => {
+            let file = flag_value(&args, "--library-export")
+                .ok_or_else(|| anyhow::anyhow!("--library-export <файл.jsonl>"))?;
+            let settings = settings::Settings::load();
+            let library = crate::library::Library::open_read(&crate::library::resolve_path(&settings))?
+                .ok_or_else(|| anyhow::anyhow!("библиотека не найдена"))?;
+            let count = library.export(&file)?;
+            println!("экспортировано {count} записей в {file}");
+            return Ok(());
+        }
+        Some("--library-import") => {
+            let file = flag_value(&args, "--library-import")
+                .ok_or_else(|| anyhow::anyhow!("--library-import <файл.jsonl>"))?;
+            let settings = settings::Settings::load();
+            let mut library =
+                crate::library::Library::open(&crate::library::resolve_path(&settings))?;
+            let report = library.import(std::path::Path::new(&file))?;
+            println!(
+                "импортировано: записано {} · пропущено {} · отброшено {}",
+                report.written, report.skipped, report.rejected
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1120.0, 760.0])
+            .with_min_inner_size([860.0, 560.0])
+            .with_title("MC Mods RU — перевод модов Minecraft"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "MC Mods RU",
+        options,
+        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+    )?;
+    Ok(())
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn cli_scan(dir: &str, pack: Option<&str>, instance: Option<&str>) -> anyhow::Result<()> {
+    let mut settings = settings::Settings::load();
+    if let Some(instance) = instance {
+        settings.instance_root = instance.to_string();
+        settings.apply_instance_root()?;
+    }
+    let path = Path::new(dir).to_path_buf();
+    // Явно переданная папка важнее корня сборки из конфига.
+    let path = if path.is_dir() {
+        path
+    } else {
+        PathBuf::from(&settings.mods_dir)
+    };
+    if !path.is_dir() {
+        anyhow::bail!("папка не найдена: {}", path.display());
+    }
+    if let Some(pack) = pack {
+        settings.existing_pack = true;
+        settings.existing_pack_path = pack.to_string();
+    }
+    let report = scan::scan(
+        &path,
+        &scan::ScanOptions {
+            reuse_existing: settings.reuse_existing,
+            skip_non_latin: settings.skip_non_latin,
+            pack_path: settings.pack_path(),
+            cache: Some(translate::open_cache(&settings)),
+            library: crate::library::open_read_for_settings(&settings),
+            library_mode: settings.library_mode,
+        },
+    );
+    for m in &report.mods {
+        let status = match &m.error {
+            Some(err) => format!("ошибка: {err}"),
+            None if !m.has_langs() => "нет en_us".to_string(),
+            None => format!(
+                "{} строк, {} к переводу (библиотека: {}, кэш: {})",
+                m.strings, m.todo, m.library_strings, m.cache_strings
+            ),
+        };
+        println!("{:<45} {:<28} {}", m.file_name, m.mod_id, status);
+    }
+    println!(
+        "\nвсего .jar: {} · с локализацией: {} · без локализации: {}",
+        report.mods.len(),
+        report.mods.iter().filter(|m| m.has_langs()).count(),
+        report.jars_without_lang
+    );
+    Ok(())
+}
+
+fn cli_run(
+    dir: &str,
+    limit: Option<usize>,
+    pack: Option<&str>,
+    dry_run: bool,
+    instance: Option<&str>,
+    enable_resourcepack: bool,
+) -> anyhow::Result<()> {
+    let mut settings = settings::Settings::load();
+    if let Some(instance) = instance {
+        settings.instance_root = instance.to_string();
+        settings.apply_instance_root()?;
+    }
+    if let Some(pack) = pack {
+        settings.existing_pack = true;
+        settings.existing_pack_path = pack.to_string();
+    }
+    if enable_resourcepack {
+        settings.enable_resourcepack = true;
+    }
+    // В обычном режиме CLI принимает папку mods; в режиме сборки берётся путь из instance_root.
+    if Path::new(dir).is_dir() {
+        settings.mods_dir = dir.to_string();
+    }
+    let path = PathBuf::from(&settings.mods_dir);
+    if !path.is_dir() {
+        anyhow::bail!("папка mods не найдена: {}", path.display());
+    }
+    if let Some(game_dir) = game::game_dir(&settings.mods_dir) {
+        if let Some(version) = game::detect_version(&game_dir) {
+            match game::pack_format_for(&version) {
+                Some(format) => {
+                    settings.pack_format = format;
+                    println!("Версия игры: {version} · pack_format {format}");
+                }
+                None => println!(
+                    "Версия игры {version} неизвестна — pack_format: {}",
+                    settings.pack_format
+                ),
+            }
+        }
+    }
+    settings.max_strings = limit;
+    let report = scan::scan(
+        &path,
+        &scan::ScanOptions {
+            reuse_existing: settings.reuse_existing,
+            skip_non_latin: settings.skip_non_latin,
+            pack_path: settings.pack_path(),
+            cache: Some(translate::open_cache(&settings)),
+            library: crate::library::open_read_for_settings(&settings),
+            library_mode: settings.library_mode,
+        },
+    );
+    let mods: Vec<model::ModEntry> = report.mods.into_iter().filter(|m| m.has_langs()).collect();
+    println!("модов с локализацией: {}", mods.len());
+    for warning in &report.warnings {
+        println!("предупреждение: {warning}");
+    }
+
+    if dry_run {
+        let todo: usize = mods
+            .iter()
+            .map(|m| {
+                m.namespaces
+                    .iter()
+                    .map(|ns| ns.entries.len())
+                    .sum::<usize>()
+            })
+            .sum();
+        println!("dry-run: строк в языковых файлах: {todo}");
+        let conflicts = model::source_conflicts(&mods);
+        println!(
+            "dry-run: конфликтов namespace/key с разными исходниками: {}",
+            conflicts.len()
+        );
+        for (namespace, key, first_mod, second_mod) in conflicts.iter().take(10) {
+            println!("  {namespace}/{key}: {first_mod} <> {second_mod}");
+        }
+        println!("dry-run: файлы и кэш не изменялись, запросы к LLM не отправлялись");
+        return Ok(());
+    }
+
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || translate::run_job(settings, mods, tx, cancel));
+
+    let mut last_percent = 0usize;
+    let mut finished = false;
+    for event in rx {
+        match event {
+            translate::Event::Log(line) => println!("{line}"),
+            translate::Event::Progress(p) => {
+                let percent = (p.fraction() * 100.0) as usize;
+                if percent / 5 != last_percent / 5 {
+                    last_percent = percent;
+                    println!("  {}% ({}/{})", percent, p.done, p.total);
+                }
+            }
+            translate::Event::Done(o) => {
+                println!(
+                    "готово: переведено {}, из кэша {}, пропущено {} из {} · осталось английским: {}, нет в ответе: {}, битые маркеры: {}, пусто: {}",
+                    o.translated,
+                    o.cached,
+                    o.skipped,
+                    o.total,
+                    o.untranslated,
+                    o.missing,
+                    o.broken,
+                    o.empty
+                );
+                println!("ресурспак: {}", o.pack_path.display());
+                if let Some(report_path) = &o.report_path {
+                    println!("отчёт о пропусках: {}", report_path.display());
+                }
+                finished = true;
+                break;
+            }
+            translate::Event::Failed(err) => anyhow::bail!("ошибка перевода: {err}"),
+            translate::Event::Cancelled => anyhow::bail!("перевод отменён"),
+            translate::Event::Models(_) | translate::Event::ScanDoneGeneration(_, _) => {}
+        }
+    }
+    if !finished {
+        anyhow::bail!("задача завершилась без результата");
+    }
+    Ok(())
+}

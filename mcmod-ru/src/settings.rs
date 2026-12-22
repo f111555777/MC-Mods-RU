@@ -1,0 +1,322 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProviderKind {
+    /// Старые конфиги писали "Ollama" — читаем их как llama.cpp.
+    #[serde(alias = "Ollama")]
+    Llama,
+    OpenAi,
+}
+
+impl ProviderKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProviderKind::Llama => "llama.cpp (локально)",
+            ProviderKind::OpenAi => "Облако (OpenAI-совместимый)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LibraryMode {
+    Auto,
+    Reviewed,
+}
+
+impl Default for LibraryMode {
+    fn default() -> Self {
+        LibraryMode::Auto
+    }
+}
+
+impl LibraryMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            LibraryMode::Auto => "Авто (все валидные)",
+            LibraryMode::Reviewed => "Только проверенные/mod/pack",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub instance_root: String,
+    pub mods_dir: String,
+    pub out_dir: String,
+    pub provider: ProviderKind,
+
+    #[serde(alias = "ollama_url")]
+    pub llama_url: String,
+    #[serde(alias = "ollama_model")]
+    pub llama_model: String,
+
+    pub openai_url: String,
+    pub openai_model: String,
+    pub openai_key: String,
+
+    pub temperature: f32,
+    /// Сколько строк отправлять в одном запросе.
+    pub batch_size: usize,
+    /// Переводить заново строки, для которых уже есть перевод в моде.
+    pub reuse_existing: bool,
+    /// Учитывать переводы из готового ресурспака (zip).
+    pub existing_pack: bool,
+    /// Путь к готовому ресурспаку.
+    pub existing_pack_path: String,
+    /// Пропускать строки, в которых нет латиницы (уже переведённые).
+    pub skip_non_latin: bool,
+    /// Использовать постоянную библиотеку переводов.
+    pub library_enabled: bool,
+    /// Путь к library.db; пустая строка — путь по умолчанию.
+    pub library_path: String,
+    /// Auto — все валидные записи, Reviewed — только mod/pack/manual/retain.
+    pub library_mode: LibraryMode,
+    /// Засевать библиотеку из ru_ru модов и выбранного пакета.
+    pub library_harvest: bool,
+    /// Одноразово перенести старый translations.json (по текущим model/prompt/glossary).
+    pub library_migrate_legacy: bool,
+
+    pub pack_name: String,
+    /// Подставлять имя пака по выбранным модам (иначе берётся pack_name как есть).
+    pub auto_pack_name: bool,
+    pub pack_format: u32,
+    pub glossary_path: String,
+    /// Копировать готовый ресурспак в <игра>/resourcepacks.
+    pub install_to_game: bool,
+    /// Добавить ресурс-пак в options.txt только по явному подтверждению.
+    pub enable_resourcepack: bool,
+    /// Тёмная тема интерфейса.
+    pub dark_theme: bool,
+    /// Только для отладки из CLI: ограничить число строк.
+    pub max_strings: Option<usize>,
+    /// Только для CLI: показать план без перевода и записи файлов.
+    pub dry_run: bool,
+    /// Папка для сохранения прогресса перевода.
+    #[serde(default = "default_progress_dir")]
+    pub progress_dir: Option<PathBuf>,
+}
+
+fn default_progress_dir() -> Option<PathBuf> {
+    Some(config_dir().join("progress"))
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let mods_dir = default_minecraft_mods_dir();
+        let out_dir = default_out_dir();
+        Self {
+            instance_root: String::new(),
+            mods_dir: mods_dir.to_string_lossy().to_string(),
+            out_dir: out_dir.to_string_lossy().to_string(),
+            provider: ProviderKind::Llama,
+            llama_url: "http://127.0.0.1:8080".into(),
+            llama_model: "qwen3.5-9b".into(),
+            openai_url: "https://api.deepseek.com/v1".into(),
+            openai_model: "deepseek-chat".into(),
+            openai_key: String::new(),
+            temperature: 0.2,
+            batch_size: 20,
+            reuse_existing: true,
+            existing_pack: false,
+            existing_pack_path: String::new(),
+            skip_non_latin: true,
+            library_enabled: true,
+            library_path: String::new(),
+            library_mode: LibraryMode::Auto,
+            library_harvest: true,
+            library_migrate_legacy: true,
+            pack_name: "mody-ru (RU)".into(),
+            auto_pack_name: true,
+            pack_format: 15,
+            glossary_path: String::new(),
+            install_to_game: true,
+            enable_resourcepack: false,
+            dark_theme: true,
+            max_strings: None,
+            dry_run: false,
+            progress_dir: default_progress_dir(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn base_url(&self) -> &str {
+        match self.provider {
+            ProviderKind::Llama => self.llama_url.trim(),
+            ProviderKind::OpenAi => self.openai_url.trim(),
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        match self.provider {
+            ProviderKind::Llama => self.llama_model.trim(),
+            ProviderKind::OpenAi => self.openai_model.trim(),
+        }
+    }
+
+    pub fn api_key(&self) -> &str {
+        match self.provider {
+            ProviderKind::Llama => "",
+            ProviderKind::OpenAi => self.openai_key.trim(),
+        }
+    }
+
+    /// Путь к готовому ресурспаку, если пользователь включил его учёт.
+    pub fn apply_instance_root(&mut self) -> anyhow::Result<()> {
+        let root = self.instance_root.trim();
+        if root.is_empty() {
+            return Ok(());
+        }
+        let root = PathBuf::from(root);
+        let mods = root.join("mods");
+        if !mods.is_dir() {
+            anyhow::bail!("папка mods не найдена в корне сборки: {}", root.display());
+        }
+        self.mods_dir = mods.to_string_lossy().to_string();
+        let resourcepacks = root.join("resourcepacks");
+        if resourcepacks.is_dir() {
+            self.out_dir = resourcepacks.to_string_lossy().to_string();
+        }
+        Ok(())
+    }
+
+    pub fn pack_path(&self) -> Option<PathBuf> {
+        if !self.existing_pack {
+            return None;
+        }
+        let raw = self.existing_pack_path.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(raw))
+    }
+
+    pub fn config_path() -> PathBuf {
+        crate::settings::config_dir().join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Self::default();
+        };
+        match parse_config(&bytes) {
+            Ok(settings) => settings,
+            Err(err) => {
+                let bad = path.with_extension("json.bad");
+                let _ = std::fs::copy(&path, &bad);
+                let warning = format!(
+                    "Конфиг не разобран ({err}); копия сохранена в {}, работаю на настройках по умолчанию",
+                    bad.display()
+                );
+                eprintln!("{warning}");
+                let _ = LOAD_WARNING.set(warning);
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let path = Self::config_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("не удалось создать папку {}", dir.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self).context("не удалось сериализовать config")?;
+        // tmp+rename: обрыв посреди записи не оставит битый конфиг.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &text)
+            .with_context(|| format!("не удалось записать {}", tmp.display()))?;
+        if path.exists() {
+            let backup = path.with_extension("json.bak");
+            std::fs::copy(&path, &backup).with_context(|| {
+                format!("не удалось сохранить резервную копию {}", backup.display())
+            })?;
+        }
+        std::fs::rename(&tmp, &path)
+            .with_context(|| format!("не удалось заменить {}", path.display()))
+    }
+}
+
+static LOAD_WARNING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Ошибка чтения конфига при последнем `load()` — показать пользователю.
+pub fn load_warning() -> Option<&'static str> {
+    LOAD_WARNING.get().map(String::as_str)
+}
+
+/// Блокнот и PowerShell пишут BOM: serde_json на нём падает, и настройки
+/// молча терялись бы. BOM снимаем перед разбором.
+fn parse_config(bytes: &[u8]) -> Result<Settings, serde_json::Error> {
+    serde_json::from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
+}
+
+pub fn config_dir() -> PathBuf {
+    // Позволяет запускать отдельный экземпляр со своими настройками и кэшем
+    // (например, для проверки на копии данных, не трогая рабочие).
+    if let Some(home) = std::env::var_os("MCMOD_RU_HOME") {
+        let path = PathBuf::from(home);
+        if !path.as_os_str().is_empty() {
+            return path;
+        }
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("mcmod-ru")
+}
+
+pub fn data_dir() -> PathBuf {
+    config_dir().join("cache")
+}
+
+pub fn default_out_dir() -> PathBuf {
+    dirs::document_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("mcmod-ru")
+}
+
+fn default_minecraft_mods_dir() -> PathBuf {
+    if let Some(data) = dirs::data_dir() {
+        let game = data.join(".minecraft");
+        if game.is_dir() {
+            return game.join("mods");
+        }
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("mods")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_config, ProviderKind};
+
+    #[test]
+    fn config_with_bom_is_parsed() {
+        let json = r#"{"provider":"OpenAi","openai_model":"model-from-config"}"#;
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend_from_slice(json.as_bytes());
+        let parsed = parse_config(&bytes).expect("BOM не должен ломать разбор");
+        assert_eq!(parsed.model(), "model-from-config");
+    }
+
+    #[test]
+    fn broken_config_is_an_error_not_defaults() {
+        assert!(parse_config(b"{\"provider\":").is_err());
+    }
+
+    #[test]
+    fn legacy_ollama_config_is_read_as_llama() {
+        let json = r#"{"provider":"Ollama","ollama_url":"http://127.0.0.1:8080","ollama_model":"translator:latest"}"#;
+        let parsed = parse_config(json.as_bytes()).expect("старый конфиг должен читаться");
+        assert_eq!(parsed.provider, ProviderKind::Llama);
+        assert_eq!(parsed.base_url(), "http://127.0.0.1:8080");
+        assert_eq!(parsed.model(), "translator:latest");
+    }
+}

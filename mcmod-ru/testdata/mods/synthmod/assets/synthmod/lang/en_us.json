@@ -1,0 +1,6 @@
+{
+  "block.synthmod.glowstone_ore": "Glowstone Ore",
+  "item.synthmod.ruby": "Ruby",
+  "adv.mode.entry": "Right-click to activate",
+  "tooltip.synthmod": "Deals %s damage per hit"
+}

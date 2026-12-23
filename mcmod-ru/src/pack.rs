@@ -165,6 +165,10 @@ pub fn update_resource_pack(
                 }
                 let list: Vec<(String, String)> = merged.into_iter().collect();
                 let target = lang_path(&ns, pack_format);
+                // Дедупликация: если целевой путь уже записан, пропускаем.
+                if written.contains(&target) {
+                    continue;
+                }
                 zip.start_file(target.clone(), options)?;
                 zip.write_all(render(pack_format, &list).as_bytes())?;
                 written.insert(target);
@@ -207,6 +211,11 @@ pub fn update_resource_pack(
     if touched == 0 {
         let _ = std::fs::remove_file(&tmp);
         anyhow::bail!("нечего записывать: нет ни одного перевода");
+    }
+    // Резервная копия оригинала перед заменой (не затираем существующий .bak).
+    let backup = path.with_extension("zip.bak");
+    if !backup.exists() && path.exists() {
+        let _ = std::fs::copy(path, &backup);
     }
     std::fs::rename(&tmp, path).map_err(|err| {
         let _ = std::fs::remove_file(&tmp);

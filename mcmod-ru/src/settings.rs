@@ -192,8 +192,25 @@ impl Settings {
         Some(PathBuf::from(raw))
     }
 
-    pub fn config_path() -> PathBuf {
-        crate::settings::config_dir().join("config.json")
+    /// OpenAI требует HTTPS — иначе ключ уйдёт по открытому HTTP.
+    /// Локальные адреса (127.0.0.1/localhost) допускаются для своего сервера.
+    pub fn openai_https_required(&self) -> Option<String> {
+        if self.provider == ProviderKind::OpenAi {
+            let url = self.openai_url.trim();
+            if !url.is_empty()
+                && url.starts_with("http://")
+                && !url.starts_with("http://127.0.0.1")
+                && !url.starts_with("http://localhost")
+            {
+                return Some(format!(
+                    "OpenAI-провайдер требует URL со схемой https (найдено http): {url}"
+                ));
+            }
+        }
+        None
+    }
+
+    pub fn config_path() -> PathBuf {        crate::settings::config_dir().join("config.json")
     }
 
     pub fn load() -> Self {
@@ -219,6 +236,10 @@ impl Settings {
 
     pub fn save(&self) -> anyhow::Result<()> {
         use anyhow::Context;
+
+        if let Some(err) = self.openai_https_required() {
+            return Err(anyhow::anyhow!(err));
+        }
 
         let path = Self::config_path();
         if let Some(dir) = path.parent() {

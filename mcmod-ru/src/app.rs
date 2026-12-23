@@ -432,9 +432,12 @@ impl App {
                     )
                 };
                 self.push_toast(LogLevel::Ok, text, Duration::from_secs(6));
-                // Чтобы следующий запуск удалил прошлый zip при смене имени пака
-                // (настройки сохраняются при выходе).
-                self.settings.last_pack_path = Some(outcome.pack_path.clone());
+                // Пишем путь к ресурспаку только для пакетов, созданных приложением.
+                // Для готового пака пользователя (existing_pack) путь не сохраняется,
+                // чтобы следующий запуск в обычном режиме не удалил чужой zip.
+                if !self.settings.existing_pack {
+                    self.settings.last_pack_path = Some(outcome.pack_path.clone());
+                }
                 self.outcome = Some(outcome);
             }
             Event::Failed(err) => {

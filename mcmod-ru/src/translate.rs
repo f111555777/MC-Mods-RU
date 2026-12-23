@@ -1171,9 +1171,14 @@ fn run_job_inner(
         // Удаляем ресурспак прошлого запуска, если имя пака или папка вывода сменились.
         // Иначе старые zip с прошлыми названиями остаются в папке: пользователь переводит
         // ещё моды, ждёт обновления имени, а видит старый файл с прежним названием.
+        // Удаляем только пакеты, созданные приложением (поле заполняется только в
+        // ветке «создать ресурспак» выше). Пользовательский готовый пак (existing_pack)
+        // никогда не трогаем.
+        let user_pack = settings.pack_path();
         if let Some(prev) = &settings.last_pack_path {
             let same_dir = prev.parent().map(|p| p == out_dir.as_path()).unwrap_or(false);
-            if prev != &target_path && same_dir {
+            let is_user_pack = user_pack.as_ref() == Some(prev);
+            if prev != &target_path && same_dir && !is_user_pack {
                 let _ = std::fs::remove_file(prev);
                 let _ = std::fs::remove_file(prev.with_extension("zip.bak"));
                 let _ = std::fs::remove_file(prev.with_extension("zip.tmp"));

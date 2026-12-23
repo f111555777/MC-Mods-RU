@@ -77,7 +77,7 @@ pub struct Settings {
     pub library_mode: LibraryMode,
     /// Засевать библиотеку из ru_ru модов и выбранного пакета.
     pub library_harvest: bool,
-    /// Одноразово перенести старый translations.json (по текущим model/prompt/glossary).
+    /// Одноразово перенести старый translations.json (по текущим model/prompt).
     pub library_migrate_legacy: bool,
 
     pub pack_name: String,
@@ -88,9 +88,6 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_pack_path: Option<PathBuf>,
     pub pack_format: u32,
-    pub glossary_path: String,
-    /// Копировать готовый ресурспак в <игра>/resourcepacks.
-    pub install_to_game: bool,
     /// Сразу включить ресурспак: дописать его в options.txt игры.
     pub enable_resourcepack: bool,
     /// Тёмная тема интерфейса.
@@ -137,8 +134,6 @@ impl Default for Settings {
             auto_pack_name: true,
             last_pack_path: None,
             pack_format: 15,
-            glossary_path: String::new(),
-            install_to_game: true,
             enable_resourcepack: false,
             dark_theme: true,
             max_strings: None,
@@ -170,7 +165,8 @@ impl Settings {
         }
     }
 
-    /// Путь к готовому ресурспаку, если пользователь включил его учёт.
+    /// Подставляет папку mods из корня сборки. Папку вывода не меняем:
+    /// пользователь сам выбирает, куда класть ресурспак.
     pub fn apply_instance_root(&mut self) -> anyhow::Result<()> {
         let root = self.instance_root.trim();
         if root.is_empty() {
@@ -182,10 +178,6 @@ impl Settings {
             anyhow::bail!("папка mods не найдена в корне сборки: {}", root.display());
         }
         self.mods_dir = mods.to_string_lossy().to_string();
-        let resourcepacks = root.join("resourcepacks");
-        if resourcepacks.is_dir() {
-            self.out_dir = resourcepacks.to_string_lossy().to_string();
-        }
         Ok(())
     }
 
@@ -323,5 +315,12 @@ mod tests {
         assert_eq!(parsed.provider, ProviderKind::Llama);
         assert_eq!(parsed.base_url(), "http://127.0.0.1:8080");
         assert_eq!(parsed.model(), "translator:latest");
+    }
+
+    #[test]
+    fn removed_fields_in_old_config_are_ignored() {
+        let json = r#"{"glossary_path":"glossary.txt","install_to_game":true,"pack_format":34}"#;
+        let parsed = parse_config(json.as_bytes()).expect("старые поля не должны ломать конфиг");
+        assert_eq!(parsed.pack_format, 34);
     }
 }

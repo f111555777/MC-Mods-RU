@@ -11,11 +11,13 @@ use regex::Regex;
 /// Варианты `pack_format` для выпадающего списка «Версия игры».
 pub const PACK_FORMATS: &[(u32, &str)] = &[
     (3, "1.12.2"),
-    (6, "1.16.x"),
-    (7, "1.17.x"),
-    (8, "1.18.x"),
+    (5, "1.16–1.16.1"),
+    (6, "1.16.2–1.16.5"),
+    (7, "1.17–1.17.1"),
+    (8, "1.18–1.18.2"),
     (9, "1.19–1.19.2"),
-    (12, "1.19.3–1.19.4"),
+    (12, "1.19.3"),
+    (13, "1.19.4"),
     (15, "1.20–1.20.1"),
     (18, "1.20.2"),
     (22, "1.20.3–1.20.4"),
@@ -129,11 +131,13 @@ pub fn pack_format_for(version: &str) -> Option<u32> {
     let patch = parts.get(2).copied().unwrap_or(0);
     Some(match (minor, patch) {
         (12, _) => 3,
+        (16, 0..=1) => 5,
         (16, _) => 6,
         (17, _) => 7,
         (18, _) => 8,
         (19, 0..=2) => 9,
-        (19, _) => 12,
+        (19, 3) => 12,
+        (19, 4) => 13,
         (20, 0..=1) => 15,
         (20, 2) => 18,
         (20, 3..=4) => 22,
@@ -257,15 +261,39 @@ mod tests {
     #[test]
     fn known_versions() {
         assert_eq!(pack_format_for("1.12.2"), Some(3));
+        assert_eq!(pack_format_for("1.16"), Some(5));
+        assert_eq!(pack_format_for("1.16.1"), Some(5));
+        assert_eq!(pack_format_for("1.16.2"), Some(6));
         assert_eq!(pack_format_for("1.16.5"), Some(6));
         assert_eq!(pack_format_for("1.19.2"), Some(9));
         assert_eq!(pack_format_for("1.19.3"), Some(12));
+        assert_eq!(pack_format_for("1.19.4"), Some(13));
         assert_eq!(pack_format_for("1.20.1"), Some(15));
         assert_eq!(pack_format_for("1.20.4"), Some(22));
         assert_eq!(pack_format_for("1.20.6"), Some(32));
         assert_eq!(pack_format_for("1.21.1"), Some(34));
         assert_eq!(pack_format_for("1.21.4"), Some(46));
         assert_eq!(pack_format_for("1.21.8"), Some(64));
+    }
+
+    #[test]
+    fn table_matches_version_ranges() {
+        let cases = [
+            ("1.16.1", 5),
+            ("1.16.5", 6),
+            ("1.17.1", 7),
+            ("1.18.2", 8),
+            ("1.19.3", 12),
+            ("1.19.4", 13),
+            ("1.21.3", 42),
+            ("1.21.5", 55),
+            ("1.21.6", 63),
+            ("1.21.7", 64),
+        ];
+        for (version, format) in cases {
+            assert_eq!(pack_format_for(version), Some(format), "{version}");
+            assert!(PACK_FORMATS.iter().any(|(value, _)| *value == format));
+        }
     }
 
     #[test]

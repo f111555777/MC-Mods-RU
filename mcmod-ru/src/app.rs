@@ -87,8 +87,6 @@ pub struct App {
 
     sort_key: SortKey,
     sort_asc: bool,
-    show_temp_help: bool,
-    show_batch_help: bool,
     pack_path_edited: bool,
     /// Формат версии не переопределять автоопределением.
     auto_format: bool,
@@ -133,8 +131,6 @@ impl App {
             show_key: false,
             sort_key: SortKey::Name,
             sort_asc: true,
-            show_temp_help: false,
-            show_batch_help: false,
             pack_path_edited: false,
             auto_format: true,
             checking: false,
@@ -785,49 +781,34 @@ impl App {
 
                     ui.add_space(8.0);
                     ui.label(RichText::new("Куда класть ресурспак").strong());
-                    ui.add_enabled_ui(!self.settings.install_to_game, |ui| {
-                        ui.horizontal(|ui| {
-                            let field_width = (ui.available_width()
-                                - ui.spacing().interact_size.x
-                                - ui.spacing().item_spacing.x)
-                                .max(0.0);
-                            ui.add_sized(
-                                [field_width, ui.spacing().interact_size.y],
-                                egui::TextEdit::singleline(&mut self.settings.out_dir),
-                            );
-                            if ui.button("…").clicked() {
-                                let mut dialog =
-                                    rfd::FileDialog::new().set_title("Папка для ресурспака");
-                                if let Some(dir) = picker_start_dir(
-                                    &self.settings.instance_root,
-                                    &self.settings.out_dir,
-                                ) {
-                                    dialog = dialog.set_directory(dir);
-                                }
-                                if let Some(dir) = dialog.pick_folder() {
-                                    self.settings.out_dir = dir.to_string_lossy().to_string();
-                                }
+                    ui.horizontal(|ui| {
+                        let field_width = (ui.available_width()
+                            - ui.spacing().interact_size.x
+                            - ui.spacing().item_spacing.x)
+                            .max(0.0);
+                        ui.add_sized(
+                            [field_width, ui.spacing().interact_size.y],
+                            egui::TextEdit::singleline(&mut self.settings.out_dir),
+                        );
+                        if ui.button("…").clicked() {
+                            let mut dialog =
+                                rfd::FileDialog::new().set_title("Папка для ресурспака");
+                            if let Some(dir) = picker_start_dir(
+                                &self.settings.instance_root,
+                                &self.settings.out_dir,
+                            ) {
+                                dialog = dialog.set_directory(dir);
                             }
-                        });
+                            if let Some(dir) = dialog.pick_folder() {
+                                self.settings.out_dir = dir.to_string_lossy().to_string();
+                            }
+                        }
                     });
-                    ui.checkbox(
-                        &mut self.settings.install_to_game,
-                        "Писать прямо в папку resourcepacks игры",
-                    );
                     ui.checkbox(
                         &mut self.settings.enable_resourcepack,
                         "Сразу включить ресурспак",
                     )
-                    .on_hover_text("Допишет пак в options.txt игры (строка resourcePacks), чтобы он был включён при следующем запуске. Игра должна быть закрыта.");
-                    if self.settings.install_to_game {
-                        ui.label(
-                            RichText::new(
-                                "Пак запишется в resourcepacks рядом с папкой mods. Если папка игры не определится — в папку из поля выше.",
-                            )
-                            .small()
-                            .weak(),
-                        );
-                    }
+                    .on_hover_text("Допишет пак в options.txt игры, если выбранная папка — resourcepacks этой сборки. Игра должна быть закрыта.");
 
                     ui.separator();
                     ui.label(RichText::new("Переводчик").strong());
@@ -890,36 +871,32 @@ impl App {
                         if ui.button("Проверить связь").clicked() {
                             self.check_connection();
                         }
-                        ui.label(
-                            RichText::new(format!("{} моделей", self.models.len()))
-                                .small()
-                                .weak(),
-                        );
+                        if !self.models.is_empty() {
+                            ui.label(
+                                RichText::new(format!("{} моделей", self.models.len()))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
                     });
 
                     ui.separator();
                     ui.label(RichText::new("Параметры").strong());
                     ui.horizontal(|ui| {
-                        if ui.link("Температура").on_hover_text("Меньше — точнее, больше — креативнее. Для модов лучше 0.1–0.3.").clicked() {
-                            self.show_temp_help = !self.show_temp_help;
-                        }
+                        ui.label("Температура").on_hover_text(
+                            "Меньше — точнее, больше — креативнее. Для модов лучше 0.1–0.3.",
+                        );
                         ui.add(
                             egui::Slider::new(&mut self.settings.temperature, 0.0..=1.0)
                                 .fixed_decimals(2),
                         );
                     });
-                    if self.show_temp_help {
-                        ui.label(RichText::new("Меньше — точнее, больше — креативнее. Для модов лучше 0.1–0.3.").small().weak());
-                    }
                     ui.horizontal(|ui| {
-                        if ui.link("Строк в запросе").on_hover_text("Больше — быстрее, но выше риск путаницы строк. Оптимально 10–20.").clicked() {
-                            self.show_batch_help = !self.show_batch_help;
-                        }
+                        ui.label("Строк в запросе").on_hover_text(
+                            "Больше — быстрее, но выше риск путаницы строк. Оптимально 10–20.",
+                        );
                         ui.add(egui::DragValue::new(&mut self.settings.batch_size).range(1..=80));
                     });
-                    if self.show_batch_help {
-                        ui.label(RichText::new("Больше — быстрее, но выше риск путаницы строк. Оптимально 10–20.").small().weak());
-                    }
                     ui.checkbox(
                         &mut self.settings.reuse_existing,
                         "Использовать готовый перевод из мода",
@@ -992,18 +969,9 @@ impl App {
 
                     ui.separator();
                     ui.label(RichText::new("Ресурспак").strong());
-                    if self.settings.existing_pack {
-                        ui.label(
-                            RichText::new(
-                                "Переводы дописываются в выбранный zip — имя и версия пака не используются.",
-                            )
-                            .small()
-                            .weak(),
-                        );
-                    }
                     ui.horizontal(|ui| {
                         ui.label("Имя пака").on_hover_text(
-                            "В режиме «авто» имя собирается из названий отмеченных модов и суффикса «(RU)». Для одного мода — «Название (RU)», для нескольких — «Первый + N (RU)». Снимите галочку, чтобы ввести своё.",
+                            "В режиме «авто» имя собирается из названий отмеченных модов + «(RU)». Снимите галочку, чтобы ввести своё.",
                         );
                         ui.checkbox(&mut self.settings.auto_pack_name, "авто");
                     });
@@ -1018,22 +986,26 @@ impl App {
                     );
                     ui.horizontal(|ui| {
                         ui.label("Версия игры").on_hover_text(
-                            "Версия Minecraft, для которой собирается ресурспак (pack_format в pack.mcmeta).",
+                            "Определяется по папке сборки; можно выбрать вручную.",
                         );
                         let current = PACK_FORMATS
                             .iter()
                             .find(|(v, _)| *v == self.settings.pack_format)
-                            .map(|(_, name)| format!("{name} ({})", self.settings.pack_format))
-                            .unwrap_or_else(|| format!("{}", self.settings.pack_format));
+                            .map(|(_, name)| *name)
+                            .unwrap_or("");
                         egui::ComboBox::from_id_salt("pack_format")
-                            .selected_text(current)
+                            .selected_text(if current.is_empty() {
+                                format!("pack_format {}", self.settings.pack_format)
+                            } else {
+                                current.to_string()
+                            })
                             .show_ui(ui, |ui| {
                                 for (value, version) in PACK_FORMATS {
                                     if ui
                                         .selectable_value(
                                             &mut self.settings.pack_format,
                                             *value,
-                                            format!("{version} — {value}"),
+                                            *version,
                                         )
                                         .changed()
                                     {
@@ -1042,33 +1014,9 @@ impl App {
                                     }
                                 }
                             });
-                        if !self.auto_format {
-                            ui.label(RichText::new("вручную").weak().small());
-                        }
                     });
 
                     ui.separator();
-                    ui.label(RichText::new("Глоссарий (необязательно)").strong());
-                    ui.horizontal(|ui| {
-                        let field_width = (ui.available_width()
-                            - ui.spacing().interact_size.x
-                            - ui.spacing().item_spacing.x)
-                            .max(0.0);
-                        ui.add_sized(
-                            [field_width, ui.spacing().interact_size.y],
-                            egui::TextEdit::singleline(&mut self.settings.glossary_path)
-                                .hint_text("термин = перевод"),
-                        );
-                        if ui.button("…").clicked() {
-                            if let Some(file) = rfd::FileDialog::new()
-                                .set_title("Файл глоссария")
-                                .add_filter("Текст", &["txt", "md"])
-                                .pick_file()
-                            {
-                                self.settings.glossary_path = file.to_string_lossy().to_string();
-                            }
-                        }
-                    });
 
                     ui.add_space(8.0);
                     ui.label(RichText::new("Библиотека переводов").strong());
@@ -1097,22 +1045,23 @@ impl App {
                         ui.add_sized(
                             [field_width, ui.spacing().interact_size.y],
                             egui::TextEdit::singleline(&mut self.settings.library_path)
-                                .hint_text("путь library.db (пусто = по умолчанию)"),
-                        );
+                                .hint_text("путь library.db"),
+                        )
+                        .on_hover_text(format!(
+                            "Файл библиотеки: {}",
+                            crate::library::resolve_path(&self.settings).display()
+                        ));
                     });
-                    ui.label(
-                        RichText::new(format!("Файл: {}", crate::library::resolve_path(&self.settings).display()))
-                            .small()
-                            .weak(),
-                    );
                     ui.checkbox(
                         &mut self.settings.library_harvest,
-                        "Засевать из ru_ru модов и готового пакета",
-                    );
+                        "Пополнять из ru_ru модов и готового пака",
+                    )
+                    .on_hover_text("Засевать библиотеку готовыми переводами из модов и выбранного ресурспака.");
                     ui.checkbox(
                         &mut self.settings.library_migrate_legacy,
-                        "Переносить старый translations.json при запуске",
-                    );
+                        "Переносить старый кэш",
+                    )
+                    .on_hover_text("Одноразово перенести старый translations.json в библиотеку при запуске.");
                     if ui.button("Статистика библиотеки").clicked() {
                         match crate::library::Library::open_read(&crate::library::resolve_path(&self.settings)) {
                             Ok(Some(library)) => match library.stats() {

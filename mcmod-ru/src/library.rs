@@ -607,13 +607,12 @@ impl Library {
     /// Старый формат: `{"entries": {sha256(model_salt + "\0" + source): translation}}`.
     /// Источники нужно перечислить (например, из просканированных модов), иначе
     /// обратно получить ключ невозможно. Импортируются только совпадения по текущему
-    /// model/prompt/glossary; записи с пониженным доверием не перетирают лучшие.
+    /// model/prompt; записи с пониженным доверием не перетирают лучшие.
     pub fn migrate_legacy_cache(
         &mut self,
         cache_path: &Path,
         sources: &[String],
         model: &str,
-        glossary: &str,
         prompt_version: &str,
     ) -> Result<MigrationReport> {
         let mut report = MigrationReport::default();
@@ -630,8 +629,8 @@ impl Library {
             return Ok(report);
         };
 
-        let salt = format!("{model}|{prompt_version}|{glossary}");
-        let glossary_hash = Some(sha256_hex(glossary.as_bytes()));
+        // Хвостовой `|` — совместимость с ключами старого кэша (пустой глоссарий).
+        let salt = format!("{model}|{prompt_version}|");
         let mut inputs = Vec::new();
         for source in sources {
             let key = legacy_key(&salt, source);
@@ -643,7 +642,7 @@ impl Library {
                         origin: Origin::Model,
                         model: Some(model.to_string()),
                         prompt_version: Some(prompt_version.to_string()),
-                        glossary_hash: glossary_hash.clone(),
+                        glossary_hash: None,
                     });
                 }
                 Some(_) => report.rejected += 1,
@@ -1188,7 +1187,7 @@ mod tests {
         .unwrap();
 
         let report = lib
-            .migrate_legacy_cache(&cache_path, &["Hello".to_string()], "test-model", "", "v2")
+            .migrate_legacy_cache(&cache_path, &["Hello".to_string()], "test-model", "v2")
             .unwrap();
         assert_eq!(report.imported, 1);
         assert_eq!(report.not_found, 0);

@@ -57,7 +57,7 @@ pub struct Outcome {
     pub report_path: Option<PathBuf>,
 }
 
-/// Кэш переводов: «модель + глоссарий + исходная строка» -> перевод.
+/// Кэш переводов: «модель + версия промпта + исходная строка» -> перевод.
 #[derive(Default, Serialize, Deserialize)]
 struct CacheFile {
     entries: HashMap<String, String>,
@@ -71,7 +71,7 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn open(model: &str, glossary: &str) -> Self {
+    pub fn open(model: &str) -> Self {
         let path = crate::settings::data_dir().join("translations.json");
         let entries = std::fs::read(&path)
             .ok()
@@ -91,7 +91,7 @@ impl Cache {
             path,
             entries,
             dirty: false,
-            model_salt: cache_salt(model, glossary),
+            model_salt: cache_salt(model),
         }
     }
 
@@ -159,8 +159,10 @@ impl Cache {
     }
 }
 
-fn cache_salt(model: &str, glossary: &str) -> String {
-    format!("{model}|{PROMPT_VERSION}|{glossary}")
+/// Соль кэша. Хвостовой `|` оставлен для совместимости с ключами,
+/// посчитанными до удаления глоссария (тогда он был пустым).
+fn cache_salt(model: &str) -> String {
+    format!("{model}|{PROMPT_VERSION}|")
 }
 
 struct NamespaceData {
@@ -210,14 +212,6 @@ fn begin_phase(tx: &Sender<Event>, progress: &mut Progress, phase: Phase) {
     progress.phase_started = Some(std::time::Instant::now());
     progress.phase_deadline = None;
     let _ = tx.send(Event::Progress(progress.clone()));
-}
-
-fn glossary_hash(glossary: &str) -> Option<String> {
-    if glossary.trim().is_empty() {
-        None
-    } else {
-        Some(library::sha256_hex(glossary.as_bytes()))
-    }
 }
 
 enum HitKind {
@@ -307,17 +301,7 @@ fn run_job_inner(
     }
 
     // Куда писать пак — считаем заранее, чтобы проверить пути до перевода.
-    let direct_dir = if settings.install_to_game {
-        let root_resourcepacks = (!settings.instance_root.trim().is_empty())
-            .then(|| PathBuf::from(settings.instance_root.trim()).join("resourcepacks"))
-            .filter(|path| path.is_dir() || settings.instance_root.trim() != "");
-        root_resourcepacks.or_else(|| crate::game::resourcepacks_dir(&settings.mods_dir))
-    } else {
-        None
-    };
-    let out_dir = direct_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(&settings.out_dir));
+    let out_dir = PathBuf::from(&settings.out_dir);
 
     // Preflight: минуты перевода не должны заканчиваться ошибкой пути.
     if let Some(target) = settings.pack_path() {
@@ -363,8 +347,7 @@ fn run_job_inner(
     }
 
     // 2. Что нужно перевести.
-    let glossary = read_glossary(&settings.glossary_path);
-    let mut cache = Cache::open(&model, &glossary);
+    let mut cache = Cache::open(&model);
     log_at(
         tx,
         LogLevel::Model,
@@ -414,7 +397,6 @@ fn run_job_inner(
                 &cache_path,
                 &sources,
                 &model,
-                &glossary,
                 PROMPT_VERSION,
             ) {
                 Ok(report)
@@ -710,7 +692,7 @@ fn run_job_inner(
     let _ = tx.send(Event::Progress(progress.clone()));
 
     if total > 0 {
-        let translator = Translator::new(settings, &glossary);
+        let translator = Translator::new(settings);
         log_at(
             tx,
             LogLevel::Model,
@@ -914,7 +896,7 @@ fn run_job_inner(
                                     origin: Origin::Model,
                                     model: Some(model.clone()),
                                     prompt_version: Some(PROMPT_VERSION.to_string()),
-                                    glossary_hash: glossary_hash(&glossary),
+                                    glossary_hash: None,
                                 });
                                 if pending_library.len() >= 256 {
                                     flush_library(
@@ -1124,7 +1106,7 @@ fn run_job_inner(
                             origin: Origin::Manual,
                             model: None,
                             prompt_version: None,
-                            glossary_hash: glossary_hash(&glossary),
+                            glossary_hash: None,
                         }];
                         if let Some(library) = library.as_mut() {
                             match library.put_global_batch(&inputs) {
@@ -1281,25 +1263,6 @@ fn run_job_inner(
         }
     };
 
-    if settings.pack_path().is_none() && settings.install_to_game {
-        if direct_dir.is_some() {
-            log(
-                tx,
-                "Записан прямо в resourcepacks игры — включите его в Настройках → Наборы ресурсов"
-                    .to_string(),
-            );
-        } else {
-            log_at(
-                tx,
-                LogLevel::Warn,
-                format!(
-                    "Папка игры рядом с mods не найдена — пак сохранён в {}. Скопируйте его в resourcepacks вручную.",
-                    out_dir.display()
-                ),
-            );
-        }
-    }
-
     flush_library(library.as_mut(), &mut pending_library, tx);
     if let Some(library) = library.as_ref() {
         if let Ok(stats) = library.stats() {
@@ -1333,7 +1296,7 @@ fn run_job_inner(
 /// Кэш для текущих настроек — скан использует его, чтобы не обещать
 /// «к переводу» строки, которые уже лежат в кэше.
 pub fn open_cache(settings: &Settings) -> Cache {
-    Cache::open(settings.model(), &read_glossary(&settings.glossary_path))
+    Cache::open(settings.model())
 }
 
 fn miss_label(reason: Miss) -> &'static str {
@@ -1352,19 +1315,6 @@ fn short(text: &str) -> String {
     } else {
         short
     }
-}
-
-fn read_glossary(path: &str) -> String {
-    if path.trim().is_empty() {
-        return String::new();
-    }
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .take(150)
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn make_batches(queue: &[String], batch_size: usize, char_budget: usize) -> Vec<Vec<usize>> {
@@ -1470,10 +1420,8 @@ mod tests {
     use super::cache_salt;
 
     #[test]
-    fn glossary_changes_cache_identity() {
-        assert_ne!(
-            cache_salt("model", "Flux = Поток"),
-            cache_salt("model", "Flux = Энергия")
-        );
+    fn cache_salt_keeps_empty_glossary_compat() {
+        assert_eq!(cache_salt("model"), "model|v2|");
+        assert_ne!(cache_salt("model-a"), cache_salt("model-b"));
     }
 }

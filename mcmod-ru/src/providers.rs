@@ -72,14 +72,7 @@ fn llama_base(url: &str) -> String {
 }
 
 impl Translator {
-    pub fn new(settings: &Settings, glossary: &str) -> Self {
-        let mut system_prompt = SYSTEM_PROMPT.to_string();
-        if !glossary.trim().is_empty() {
-            system_prompt
-                .push_str("\n\nОбязательный глоссарий (используй эти переводы терминов):\n");
-            system_prompt.push_str(glossary.trim());
-            system_prompt.push('\n');
-        }
+    pub fn new(settings: &Settings) -> Self {
         let base = match settings.provider {
             ProviderKind::Llama => llama_base(settings.base_url()),
             ProviderKind::OpenAi => trim_url(settings.base_url()),
@@ -91,7 +84,7 @@ impl Translator {
             model: settings.model().to_string(),
             key: settings.api_key().to_string(),
             temperature: settings.temperature,
-            system_prompt,
+            system_prompt: SYSTEM_PROMPT.to_string(),
         }
     }
 

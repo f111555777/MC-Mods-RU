@@ -36,7 +36,14 @@ pub fn load(path: &Path) -> Result<PackTranslations> {
         }
         let mut bytes = Vec::new();
         use std::io::Read;
-        if entry.read_to_end(&mut bytes).is_err() {
+        const MAX_LANG_ENTRY: u64 = 64 * 1024 * 1024;
+        if entry.size() > MAX_LANG_ENTRY {
+            continue;
+        }
+        if entry.take(MAX_LANG_ENTRY + 1).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        if bytes.len() as u64 > MAX_LANG_ENTRY {
             continue;
         }
         let text = crate::lang::decode_text(&bytes);

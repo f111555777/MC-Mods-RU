@@ -118,10 +118,13 @@ impl Translator {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok());
         let mut response = response;
-        let text = response
-            .body_mut()
+        let mut body = response.body_mut();
+        let text = body
             .read_to_string()
             .with_context(|| format!("чтение ответа {url}"))?;
+        if text.len() > 10 * 1024 * 1024 {
+            anyhow::bail!("ответ слишком большой ({}) — превышает лимит 10 МБ", text.len());
+        }
 
         if !(200..300).contains(&status) {
             let brief = text.chars().take(400).collect::<String>();
@@ -213,7 +216,11 @@ pub fn list_models(settings: &Settings) -> Result<Vec<String>> {
                 .with_context(|| format!("GET {url}"))?;
             let mut response = response;
             let status = response.status().as_u16();
-            let text = response.body_mut().read_to_string()?;
+            let mut body = response.body_mut();
+            let text = body.read_to_string()?;
+            if text.len() > 10 * 1024 * 1024 {
+                anyhow::bail!("ответ слишком большой ({}) — превышает лимит 10 МБ", text.len());
+            }
             if !(200..300).contains(&status) {
                 bail!(
                     "{url} вернул HTTP {status}: {}",
@@ -242,7 +249,11 @@ pub fn list_models(settings: &Settings) -> Result<Vec<String>> {
             let response = request.call().with_context(|| format!("GET {url}"))?;
             let mut response = response;
             let status = response.status().as_u16();
-            let text = response.body_mut().read_to_string()?;
+            let mut body = response.body_mut();
+            let text = body.read_to_string()?;
+            if text.len() > 10 * 1024 * 1024 {
+                anyhow::bail!("ответ слишком большой ({}) — превышает лимит 10 МБ", text.len());
+            }
             if !(200..300).contains(&status) {
                 // Иначе 401 «неверный ключ» выглядел бы как «соединение есть, моделей нет».
                 bail!(

@@ -2,20 +2,25 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
 use crate::game;
 use crate::model::{
-    format_duration, lang_summary, suggested_pack_name, ModEntry, Progress, ScanReport,
+    format_duration, lang_summary, suggested_pack_name, LogLevel, LogLine, ModEntry, Phase,
+    Progress, ScanReport,
 };
 use crate::scan::ScanOptions;
 use crate::settings::{LibraryMode, ProviderKind, Settings};
 use crate::translate::{run_job, Event, Outcome};
 
 const PACK_FORMATS: &[(u32, &str)] = game::PACK_FORMATS;
+/// Сколько последних батчей хранить для спарклайна скорости.
+const SPEED_HISTORY: usize = 32;
+const LOG_ROW_HEIGHT: f32 = 19.0;
+const MAX_LOG_LINES: usize = 800;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey {
@@ -24,6 +29,27 @@ enum SortKey {
     Strings,
     Todo,
     Status,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogFilter {
+    All,
+    Important,
+    Model,
+    Errors,
+}
+
+struct LogEntry {
+    time: (u32, u32, u32),
+    level: LogLevel,
+    message: String,
+}
+
+struct Toast {
+    level: LogLevel,
+    text: String,
+    created: Instant,
+    ttl: Duration,
 }
 
 pub struct App {
@@ -40,9 +66,19 @@ pub struct App {
     rx: Receiver<Event>,
 
     progress: Progress,
-    log: Vec<String>,
+    log: Vec<LogEntry>,
+    log_filter: LogFilter,
+    log_query: String,
+    log_follow: bool,
     outcome: Option<Outcome>,
     error: Option<String>,
+
+    speed_history: Vec<f32>,
+    speed_last_done: usize,
+    speed_last_at: Option<Instant>,
+    prev_recovered: usize,
+    prev_lost: usize,
+    toasts: Vec<Toast>,
 
     models: Vec<String>,
     hide_without_lang: bool,
@@ -80,8 +116,17 @@ impl App {
             rx,
             progress: Progress::default(),
             log: Vec::new(),
+            log_filter: LogFilter::All,
+            log_query: String::new(),
+            log_follow: true,
             outcome: None,
             error: None,
+            speed_history: Vec::new(),
+            speed_last_done: 0,
+            speed_last_at: None,
+            prev_recovered: 0,
+            prev_lost: 0,
+            toasts: Vec::new(),
             models: Vec::new(),
             hide_without_lang: true,
             show_log: true,
@@ -100,10 +145,13 @@ impl App {
             if let Ok(saved) = Progress::load(&dir.join("progress.json")) {
                 if saved.done < saved.total {
                     // Возобновления нет: переведённое уже в кэше, файл прогресса — только след.
-                    app.push_log(format!(
-                        "Прошлый запуск прервался на {} / {}. Запустите перевод снова — готовые строки возьмутся из кэша.",
-                        saved.done, saved.total
-                    ));
+                    app.push_log_level(
+                        LogLevel::Warn,
+                        format!(
+                            "Прошлый запуск прервался на {} / {}. Запустите перевод снова — готовые строки возьмутся из кэша.",
+                            saved.done, saved.total
+                        ),
+                    );
                     let _ = saved.clear();
                 }
             }
@@ -136,7 +184,10 @@ impl App {
         self.scanning = true;
         self.apply_detected_version();
         if let Err(err) = self.settings.save() {
-            self.push_log(format!("Не удалось сохранить настройки: {err:#}"));
+            self.push_log_level(
+                LogLevel::Error,
+                format!("Не удалось сохранить настройки: {err:#}"),
+            );
             self.error = Some(format!("Не удалось сохранить настройки: {err:#}"));
         }
         self.mods.clear();
@@ -169,7 +220,10 @@ impl App {
             return;
         };
         let Some(version) = game::detect_version(&game_dir) else {
-            self.push_log("Версию игры определить не удалось — выберите вручную".into());
+            self.push_log_level(
+                LogLevel::Warn,
+                "Версию игры определить не удалось — выберите вручную",
+            );
             return;
         };
         match game::pack_format_for(&version) {
@@ -179,9 +233,10 @@ impl App {
                     self.push_log(format!("Версия игры: {version} → pack_format {format}"));
                 }
             }
-            None => self.push_log(format!(
-                "Версия игры {version} неизвестна — выберите формат вручную"
-            )),
+            None => self.push_log_level(
+                LogLevel::Warn,
+                format!("Версия игры {version} неизвестна — выберите формат вручную"),
+            ),
         }
     }
 
@@ -201,6 +256,12 @@ impl App {
         self.log.clear();
         self.job_running = true;
         self.progress = Progress::default();
+        self.speed_history.clear();
+        self.speed_last_done = 0;
+        self.speed_last_at = Some(Instant::now());
+        self.prev_recovered = 0;
+        self.prev_lost = 0;
+        self.toasts.clear();
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
@@ -219,63 +280,185 @@ impl App {
         std::thread::spawn(move || match crate::providers::list_models(&settings) {
             Ok(models) => {
                 if models.is_empty() {
-                    let _ = tx.send(Event::Log("Соединение есть, но список моделей пуст".into()));
+                    let _ = tx.send(Event::Log(LogLine::new(
+                        LogLevel::Warn,
+                        "Соединение есть, но список моделей пуст",
+                    )));
                 }
                 let _ = tx.send(Event::Models(models));
             }
             Err(err) => {
-                let _ = tx.send(Event::Log(format!("Ошибка соединения: {err:#}")));
+                let _ = tx.send(Event::Log(LogLine::new(
+                    LogLevel::Error,
+                    format!("Ошибка соединения: {err:#}"),
+                )));
                 let _ = tx.send(Event::Models(Vec::new()));
             }
         });
     }
 
-    fn push_log(&mut self, message: String) {
-        if self.log.len() > 800 {
+    fn push_log(&mut self, message: impl Into<String>) {
+        self.push_log_level(LogLevel::Info, message);
+    }
+
+    fn push_log_level(&mut self, level: LogLevel, message: impl Into<String>) {
+        self.push_log_entry(level, message.into());
+    }
+
+    fn push_log_entry(&mut self, level: LogLevel, message: String) {
+        if self.log.len() >= MAX_LOG_LINES {
             self.log.remove(0);
         }
-        self.log.push(message);
+        self.log.push(LogEntry {
+            time: local_hms(),
+            level,
+            message: message.clone(),
+        });
+        if level == LogLevel::Error {
+            let brief: String = message.chars().take(160).collect();
+            let text = if message.chars().count() > 160 {
+                format!("{brief}…")
+            } else {
+                brief
+            };
+            self.push_toast(LogLevel::Error, text, Duration::from_secs(7));
+        }
+    }
+
+    fn push_toast(&mut self, level: LogLevel, text: impl Into<String>, ttl: Duration) {
+        if self.toasts.len() >= 4 {
+            self.toasts.remove(0);
+        }
+        self.toasts.push(Toast {
+            level,
+            text: text.into(),
+            created: Instant::now(),
+            ttl,
+        });
+    }
+
+    /// Копит скорость по батчам для спарклайна и показывает тосты о дозапросах/потерях.
+    fn track_progress(&mut self, progress: &Progress) {
+        let now = Instant::now();
+        if progress.done > self.speed_last_done {
+            if let Some(last_at) = self.speed_last_at {
+                let secs = now.saturating_duration_since(last_at).as_secs_f32();
+                if secs > 0.05 {
+                    let rate = (progress.done - self.speed_last_done) as f32 / secs;
+                    if rate.is_finite() && rate > 0.0 {
+                        if self.speed_history.len() >= SPEED_HISTORY {
+                            self.speed_history.remove(0);
+                        }
+                        self.speed_history.push(rate);
+                    }
+                }
+            }
+            self.speed_last_done = progress.done;
+            self.speed_last_at = Some(now);
+        }
+        if progress.recovered > self.prev_recovered {
+            let delta = progress.recovered - self.prev_recovered;
+            self.push_toast(
+                LogLevel::Ok,
+                format!(
+                    "Дозапрос: добрано {delta} {} — батч {}/{}",
+                    plural_lines(delta),
+                    progress.batch_index,
+                    progress.batch_total
+                ),
+                Duration::from_secs(4),
+            );
+        }
+        self.prev_recovered = progress.recovered;
+        if progress.lost > self.prev_lost {
+            let delta = progress.lost - self.prev_lost;
+            self.push_toast(
+                LogLevel::Warn,
+                format!(
+                    "Без перевода: {delta} {} — подробности в журнале",
+                    plural_lines(delta)
+                ),
+                Duration::from_secs(5),
+            );
+        }
+        self.prev_lost = progress.lost;
     }
 
     fn on_event(&mut self, event: Event) {
         match event {
-            Event::Log(message) => {
-                self.push_log(message);
+            Event::Log(line) => {
+                self.push_log_entry(line.level, line.message);
             }
             Event::Progress(progress) => {
+                self.track_progress(&progress);
                 self.progress = progress;
             }
             Event::Done(outcome) => {
                 self.job_running = false;
                 self.cancel = None;
                 self.progress.done = self.progress.total;
+                self.progress.phase = Phase::Idle;
                 let _ = self.progress.clear();
-                self.push_log(format!(
-                    "Готово: переведено {}, из библиотеки {}, из кэша {}, ручные правки записаны {} · пропущено {} из {} · осталось английским: {}, нет в ответе: {}, битые маркеры: {}, пусто: {}",
-                    outcome.translated,
-                    outcome.library_hits,
-                    outcome.cached,
-                    outcome.manual_back,
-                    outcome.skipped,
-                    outcome.total,
-                    outcome.untranslated,
-                    outcome.missing,
-                    outcome.broken,
-                    outcome.empty
-                ));
+                let elapsed = self
+                    .progress
+                    .started
+                    .map(|started| started.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                self.push_log_entry(
+                    LogLevel::Ok,
+                    format!(
+                        "Готово: переведено {}, из библиотеки {}, из кэша {}, ручные правки записаны {} · пропущено {} из {} · осталось английским: {}, нет в ответе: {}, битые маркеры: {}, пусто: {}",
+                        outcome.translated,
+                        outcome.library_hits,
+                        outcome.cached,
+                        outcome.manual_back,
+                        outcome.skipped,
+                        outcome.total,
+                        outcome.untranslated,
+                        outcome.missing,
+                        outcome.broken,
+                        outcome.empty
+                    ),
+                );
+                let lost = outcome.untranslated + outcome.missing + outcome.broken + outcome.empty;
+                let text = if elapsed > 0.0 {
+                    format!(
+                        "Готово: переведено {} из {} · {} · без перевода {}",
+                        outcome.translated,
+                        outcome.total,
+                        format_duration(elapsed),
+                        lost
+                    )
+                } else {
+                    format!(
+                        "Готово: переведено {} из {} · без перевода {}",
+                        outcome.translated, outcome.total, lost
+                    )
+                };
+                self.push_toast(LogLevel::Ok, text, Duration::from_secs(6));
+                // Чтобы следующий запуск удалил прошлый zip при смене имени пака
+                // (настройки сохраняются при выходе).
+                self.settings.last_pack_path = Some(outcome.pack_path.clone());
                 self.outcome = Some(outcome);
             }
             Event::Failed(err) => {
                 self.job_running = false;
                 self.cancel = None;
-                self.push_log(format!("Ошибка: {err}"));
+                self.progress.phase = Phase::Idle;
+                self.push_log_entry(LogLevel::Error, format!("Ошибка: {err}"));
                 self.error = Some(err);
             }
             Event::Cancelled => {
                 self.job_running = false;
                 self.cancel = None;
+                self.progress.phase = Phase::Idle;
                 let _ = self.progress.clear();
-                self.push_log("Отменено пользователем".into());
+                self.push_log_entry(LogLevel::Warn, "Отменено пользователем".to_string());
+                self.push_toast(
+                    LogLevel::Warn,
+                    "Отмена: прогресс сохранён в кэше",
+                    Duration::from_secs(4),
+                );
             }
             Event::Models(models) => {
                 self.checking = false;
@@ -284,9 +467,12 @@ impl App {
                 // Выбранную модель молча не меняем: смена модели меняет и цену, и качество.
                 let current = self.settings.model().to_string();
                 if !self.models.is_empty() && !self.models.iter().any(|m| *m == current) {
-                    self.push_log(format!(
-                        "Модель «{current}» не найдена в списке доступных — выберите другую"
-                    ));
+                    self.push_log_level(
+                        LogLevel::Warn,
+                        format!(
+                            "Модель «{current}» не найдена в списке доступных — выберите другую"
+                        ),
+                    );
                 }
             }
             Event::ScanDoneGeneration(report, generation) => {
@@ -333,8 +519,17 @@ impl App {
             self.jars_without_lang
         ));
         for warning in self.warnings.clone() {
-            self.push_log(warning);
+            self.push_log_level(LogLevel::Warn, warning);
         }
+        let (_, _, todo) = lang_summary(&self.mods, true);
+        self.push_toast(
+            LogLevel::Info,
+            format!(
+                "Список обновлён: {total} модов · к переводу {todo} {}",
+                plural_lines(todo)
+            ),
+            Duration::from_secs(3),
+        );
     }
 }
 
@@ -444,11 +639,26 @@ fn setup_fonts(ctx: &egui::Context) {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.toasts
+            .retain(|toast| toast.created.elapsed() < toast.ttl);
+        let mut got_event = false;
         while let Ok(event) = self.rx.try_recv() {
             self.on_event(event);
+            got_event = true;
         }
-        if self.job_running || self.scanning || self.checking {
-            ctx.request_repaint_after(Duration::from_millis(150));
+        if got_event {
+            // События из рабочего потока показываем сразу, не дожидаясь тика таймера.
+            ctx.request_repaint();
+        }
+        if self.job_running || self.scanning || self.checking || !self.toasts.is_empty() {
+            let delay = if self.job_running {
+                Duration::from_millis(80)
+            } else if !self.toasts.is_empty() {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(150)
+            };
+            ctx.request_repaint_after(delay);
         }
     }
 
@@ -457,11 +667,16 @@ impl eframe::App for App {
         self.settings_panel(ui);
         self.footer(ui);
         self.mods_panel(ui);
+        let ctx = ui.ctx().clone();
+        self.toasts_ui(&ctx);
     }
 
     fn on_exit(&mut self) {
         if let Err(err) = self.settings.save() {
-            self.push_log(format!("Не удалось сохранить настройки: {err:#}"));
+            self.push_log_level(
+                LogLevel::Error,
+                format!("Не удалось сохранить настройки: {err:#}"),
+            );
             self.error = Some(format!("Не удалось сохранить настройки: {err:#}"));
         }
     }
@@ -485,7 +700,10 @@ impl App {
                     {
                         setup_theme(ui.ctx(), self.settings.dark_theme);
                         if let Err(err) = self.settings.save() {
-                            self.push_log(format!("Не удалось сохранить настройки: {err:#}"));
+                            self.push_log_level(
+                                LogLevel::Error,
+                                format!("Не удалось сохранить настройки: {err:#}"),
+                            );
                             self.error = Some(format!("Не удалось сохранить настройки: {err:#}"));
                         }
                     }
@@ -551,9 +769,14 @@ impl App {
                             egui::TextEdit::singleline(&mut self.settings.mods_dir),
                         );
                         if ui.button("…").clicked() {
-                            if let Some(dir) =
-                                rfd::FileDialog::new().set_title("Папка mods").pick_folder()
-                            {
+                            let mut dialog = rfd::FileDialog::new().set_title("Папка mods");
+                            if let Some(dir) = picker_start_dir(
+                                &self.settings.instance_root,
+                                &self.settings.mods_dir,
+                            ) {
+                                dialog = dialog.set_directory(dir);
+                            }
+                            if let Some(dir) = dialog.pick_folder() {
                                 self.settings.mods_dir = dir.to_string_lossy().to_string();
                                 self.start_scan();
                             }
@@ -573,10 +796,15 @@ impl App {
                                 egui::TextEdit::singleline(&mut self.settings.out_dir),
                             );
                             if ui.button("…").clicked() {
-                                if let Some(dir) = rfd::FileDialog::new()
-                                    .set_title("Папка для ресурспака")
-                                    .pick_folder()
-                                {
+                                let mut dialog =
+                                    rfd::FileDialog::new().set_title("Папка для ресурспака");
+                                if let Some(dir) = picker_start_dir(
+                                    &self.settings.instance_root,
+                                    &self.settings.out_dir,
+                                ) {
+                                    dialog = dialog.set_directory(dir);
+                                }
+                                if let Some(dir) = dialog.pick_folder() {
                                     self.settings.out_dir = dir.to_string_lossy().to_string();
                                 }
                             }
@@ -588,9 +816,9 @@ impl App {
                     );
                     ui.checkbox(
                         &mut self.settings.enable_resourcepack,
-                        "Включить ресурспак в options.txt (явное подтверждение)",
+                        "Сразу включить ресурспак",
                     )
-                    .on_hover_text("Изменит только запись resourcePacks; после подтверждения и закрытия игры.");
+                    .on_hover_text("Допишет пак в options.txt игры (строка resourcePacks), чтобы он был включён при следующем запуске. Игра должна быть закрыта.");
                     if self.settings.install_to_game {
                         ui.label(
                             RichText::new(
@@ -893,20 +1121,26 @@ impl App {
                                     stats.total, stats.global, stats.mod_entries, stats.reviewed,
                                     stats.path.display()
                                 )),
-                                Err(err) => self.push_log(format!("Не удалось прочитать статистику библиотеки: {err:#}")),
+                                Err(err) => self.push_log_level(
+                                    LogLevel::Error,
+                                    format!("Не удалось прочитать статистику библиотеки: {err:#}"),
+                                ),
                             },
                             Ok(None) => self.push_log("Библиотека не найдена — она создатся при первом переводе".to_string()),
-                            Err(err) => self.push_log(format!("Не удалось открыть библиотеку: {err:#}")),
+                            Err(err) => self.push_log_level(
+                                LogLevel::Error,
+                                format!("Не удалось открыть библиотеку: {err:#}"),
+                            ),
                         }
                     }
 
                     ui.add_space(10.0);
                     if ui.button("Сохранить настройки").clicked() {
                         match self.settings.save() {
-                            Ok(()) => self.push_log("Настройки сохранены".into()),
+                            Ok(()) => self.push_log_level(LogLevel::Ok, "Настройки сохранены"),
                             Err(err) => {
                                 let message = format!("Не удалось сохранить настройки: {err:#}");
-                                self.push_log(message.clone());
+                                self.push_log_level(LogLevel::Error, message.clone());
                                 self.error = Some(message);
                             }
                         }
@@ -954,14 +1188,20 @@ impl App {
     fn footer(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("footer")
             .resizable(true)
-            .default_size(if self.show_log { 210.0 } else { 110.0 })
-            .size_range(egui::Rangef::new(110.0, 260.0))
+            .default_size(if self.show_log { 300.0 } else { 150.0 })
+            .size_range(egui::Rangef::new(140.0, 560.0))
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if self.job_running {
                         let fraction = self.progress.fraction();
-                        let bar = egui::ProgressBar::new(fraction)
+                        let smooth = ui.ctx().animate_value_with_time(
+                            egui::Id::unique("progress_smooth"),
+                            fraction,
+                            0.35,
+                        );
+                        let bar = egui::ProgressBar::new(smooth)
                             .text(format!("{} / {}", self.progress.done, self.progress.total))
                             .animate(true);
                         ui.add_sized([ui.available_width() - 220.0, 22.0], bar);
@@ -993,6 +1233,11 @@ impl App {
                     }
                 });
 
+                if self.job_running {
+                    self.status_pulse(ui);
+                    self.stats_row(ui);
+                }
+
                 if let Some(outcome) = &self.outcome {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1017,24 +1262,319 @@ impl App {
                     ui.label(RichText::new(error).color(Color32::from_rgb(190, 72, 72)));
                 }
 
-                if self.job_running && !self.progress.label.is_empty() {
-                    ui.label(RichText::new(&self.progress.label).small().weak().italics());
+                self.log_toolbar(ui);
+                if self.show_log {
+                    self.log_panel(ui);
                 }
+            });
+    }
 
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.show_log, "Журнал");
-                    if !self.log.is_empty() && ui.button("Очистить").clicked() {
-                        self.log.clear();
+    /// Живая строка статуса: что прямо сейчас делает программа/модель и сколько это длится.
+    fn status_pulse(&self, ui: &mut egui::Ui) {
+        let p = &self.progress;
+        let dark = ui.visuals().dark_mode;
+        let accent = accent_color(dark);
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(14.0));
+            let phase_secs = p
+                .phase_started
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0);
+            let mut parts: Vec<String> = Vec::new();
+            match p.phase {
+                Phase::Idle | Phase::Prepare => {
+                    parts.push("Подготовка: читаю кэш и библиотеку…".into())
+                }
+                Phase::Build => parts.push("Сборка ресурспака…".into()),
+                _ => {
+                    if p.batch_index > 0 {
+                        parts.push(format!(
+                            "Батч {}/{} · {} {}",
+                            p.batch_index,
+                            p.batch_total,
+                            p.batch_size,
+                            plural_lines(p.batch_size)
+                        ));
+                    }
+                    let detail = match p.phase {
+                        Phase::Request => format!("запрос к модели {:.1} с", phase_secs),
+                        Phase::RetryWait => {
+                            let left = p
+                                .phase_deadline
+                                .map(|d| d.saturating_duration_since(Instant::now()).as_secs_f64())
+                                .unwrap_or(0.0);
+                            format!("повтор через {:.0} с", left.ceil())
+                        }
+                        Phase::Verify => format!("проверка ответа {:.1} с", phase_secs),
+                        Phase::Recover => format!("дозапрос недостающих строк {:.1} с", phase_secs),
+                        Phase::Save => format!("запись результата {:.1} с", phase_secs),
+                        _ => String::new(),
+                    };
+                    parts.push(detail);
+                    if p.phase == Phase::Request && p.max_attempts > 1 {
+                        parts.push(format!("попытка {}/{}", p.attempt.max(1), p.max_attempts));
+                    }
+                    if !p.model.is_empty() {
+                        parts.push(p.model.clone());
+                    }
+                }
+            }
+            ui.label(RichText::new(parts.join(" · ")).strong().color(accent));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.speed_history.is_empty() {
+                    let avg =
+                        self.speed_history.iter().sum::<f32>() / self.speed_history.len() as f32;
+                    ui.label(
+                        RichText::new(format!("{avg:.1} стр/с"))
+                            .small()
+                            .color(accent),
+                    );
+                    sparkline(ui, &self.speed_history, dark);
+                }
+            });
+        });
+        if !p.label.trim().is_empty()
+            && !matches!(p.phase, Phase::Idle | Phase::Prepare | Phase::Build)
+        {
+            ui.label(
+                RichText::new(format!("сейчас: «{}»", p.label))
+                    .small()
+                    .weak(),
+            );
+        }
+    }
+
+    /// Конвейер этапов текущего батча и живые счётчики.
+    fn stats_row(&self, ui: &mut egui::Ui) {
+        let p = &self.progress;
+        let dark = ui.visuals().dark_mode;
+        let accent = accent_color(dark);
+        ui.horizontal(|ui| {
+            let active = match p.phase {
+                Phase::Request | Phase::RetryWait => 0,
+                Phase::Verify => 1,
+                Phase::Recover => 2,
+                Phase::Save => 3,
+                _ => usize::MAX,
+            };
+            if active != usize::MAX {
+                let steps = ["Модель", "Проверка", "Дозапрос", "Запись"];
+                for (index, name) in steps.iter().enumerate() {
+                    let (mark, color) = if index < active {
+                        ("✓", accent)
+                    } else if index == active {
+                        ("●", accent)
+                    } else {
+                        ("·", ui.visuals().weak_text_color())
+                    };
+                    let text = RichText::new(format!("{mark} {name}")).small();
+                    let text = if index == active {
+                        text.strong().color(color)
+                    } else if index < active {
+                        text.color(color)
+                    } else {
+                        text.weak()
+                    };
+                    ui.label(text);
+                    if index + 1 < steps.len() {
+                        ui.label(RichText::new("→").small().weak());
+                    }
+                }
+            } else {
+                ui.label(
+                    RichText::new("этапы: Модель → Проверка → Дозапрос → Запись")
+                        .small()
+                        .weak(),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut counters: Vec<String> = Vec::new();
+                counters.push(format!("модель {}", p.translated_now));
+                if p.cache_hits > 0 {
+                    counters.push(format!("кэш {}", p.cache_hits));
+                }
+                if p.library_hits > 0 {
+                    counters.push(format!("библ. {}", p.library_hits));
+                }
+                if p.skipped > 0 {
+                    counters.push(format!("пропущено {}", p.skipped));
+                }
+                if p.retries > 0 {
+                    let mut text = format!("дозапросы {}", p.retries);
+                    if p.recovered > 0 {
+                        text.push_str(&format!(" (+{})", p.recovered));
+                    }
+                    counters.push(text);
+                }
+                if p.lost > 0 {
+                    counters.push(format!("без перевода {}", p.lost));
+                }
+                ui.label(RichText::new(counters.join(" · ")).small().weak());
+            });
+        });
+    }
+
+    fn log_toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.show_log, "Журнал");
+            if !self.show_log {
+                return;
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.log_query)
+                    .hint_text("поиск по журналу")
+                    .desired_width(130.0),
+            );
+            for (filter, label) in [
+                (LogFilter::All, "Всё"),
+                (LogFilter::Important, "Важно"),
+                (LogFilter::Model, "Модель"),
+                (LogFilter::Errors, "Ошибки"),
+            ] {
+                if ui
+                    .selectable_label(self.log_filter == filter, label)
+                    .clicked()
+                {
+                    self.log_filter = filter;
+                }
+            }
+            ui.checkbox(&mut self.log_follow, "Автопрокрутка");
+            let indices = self.filtered_log_indices();
+            if ui
+                .add_enabled(!indices.is_empty(), egui::Button::new("Скопировать"))
+                .on_hover_text("Скопировать видимые строки журнала в буфер обмена")
+                .clicked()
+            {
+                let text = self.visible_log_text(&indices);
+                let count = indices.len();
+                ui.ctx().copy_text(text);
+                self.push_toast(
+                    LogLevel::Ok,
+                    format!("Журнал скопирован: {count} {}", plural_lines(count)),
+                    Duration::from_secs(3),
+                );
+            }
+            if ui.button("Очистить").clicked() {
+                self.log.clear();
+            }
+            ui.label(
+                RichText::new(format!("{}/{}", indices.len(), self.log.len()))
+                    .small()
+                    .weak(),
+            );
+        });
+    }
+
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
+        let indices = self.filtered_log_indices();
+        if indices.is_empty() {
+            ui.add_space(4.0);
+            let hint = if self.log.is_empty() {
+                "Журнал пуст"
+            } else {
+                "Нет строк под выбранный фильтр"
+            };
+            ui.label(RichText::new(hint).small().weak());
+            return;
+        }
+        let dark = ui.visuals().dark_mode;
+        let follow = self.log_follow;
+        let log = &self.log;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical()
+                .id_salt("log_scroll")
+                .auto_shrink([false, false])
+                .stick_to_bottom(follow)
+                .show_rows(ui, LOG_ROW_HEIGHT, indices.len(), |ui, range| {
+                    for row in range {
+                        draw_log_row(ui, &log[indices[row]], dark);
                     }
                 });
-                if self.show_log {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
+        });
+    }
+
+    fn filtered_log_indices(&self) -> Vec<usize> {
+        let query = self.log_query.trim().to_lowercase();
+        self.log
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                let level_ok = match self.log_filter {
+                    LogFilter::All => true,
+                    LogFilter::Important => {
+                        matches!(entry.level, LogLevel::Warn | LogLevel::Error)
+                    }
+                    LogFilter::Model => entry.level == LogLevel::Model,
+                    LogFilter::Errors => entry.level == LogLevel::Error,
+                };
+                level_ok && (query.is_empty() || entry.message.to_lowercase().contains(&query))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn visible_log_text(&self, indices: &[usize]) -> String {
+        let mut out = String::new();
+        for &index in indices {
+            let entry = &self.log[index];
+            out.push_str(&format!(
+                "[{:02}:{:02}:{:02}] {:6} {}\n",
+                entry.time.0,
+                entry.time.1,
+                entry.time.2,
+                level_badge(entry.level),
+                entry.message
+            ));
+        }
+        out
+    }
+
+    /// Всплывающие уведомления в правом верхнем углу.
+    fn toasts_ui(&mut self, ctx: &egui::Context) {
+        if self.toasts.is_empty() {
+            return;
+        }
+        let dark = ctx.theme() == egui::Theme::Dark;
+        egui::Area::new(egui::Id::unique("mcmod_toasts"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-14.0, 54.0))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for toast in &self.toasts {
+                    let elapsed = toast.created.elapsed().as_secs_f32();
+                    let ttl = toast.ttl.as_secs_f32().max(0.1);
+                    let fade = ((ttl - elapsed) / 0.45)
+                        .clamp(0.0, 1.0)
+                        .min((elapsed / 0.12).clamp(0.0, 1.0));
+                    if fade <= 0.0 {
+                        continue;
+                    }
+                    let style = level_style(toast.level, dark);
+                    let fill = if dark {
+                        Color32::from_rgb(20, 26, 29)
+                    } else {
+                        Color32::from_rgb(255, 255, 255)
+                    }
+                    .gamma_multiply(fade);
+                    egui::Frame::new()
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0, style.badge_fg.gamma_multiply(fade)))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            for line in &self.log {
-                                ui.label(RichText::new(line).monospace().small());
-                            }
+                            ui.set_max_width(420.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("●").color(style.badge_fg.gamma_multiply(fade)),
+                                );
+                                ui.label(
+                                    RichText::new(&toast.text)
+                                        .small()
+                                        .color(style.message.gamma_multiply(fade)),
+                                );
+                            });
                         });
                 }
             });
@@ -1322,6 +1862,26 @@ fn status_key(m: &ModEntry) -> String {
     }
 }
 
+/// Стартовая папка для диалога выбора: корень сборки, если он задан,
+/// иначе текущее значение поля, если папка существует.
+fn picker_start_dir(instance_root: &str, current: &str) -> Option<PathBuf> {
+    let root = instance_root.trim();
+    if !root.is_empty() {
+        let path = PathBuf::from(root);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    let current = current.trim();
+    if !current.is_empty() {
+        let path = PathBuf::from(current);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    None
+}
+
 fn open_in_explorer(path: &std::path::Path) {
     if path.is_dir() {
         let _ = std::process::Command::new("explorer").arg(path).spawn();
@@ -1333,4 +1893,269 @@ fn reveal_in_explorer(path: &std::path::Path) {
         .arg("/select,")
         .arg(path)
         .spawn();
+}
+
+fn accent_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(110, 205, 188)
+    } else {
+        Color32::from_rgb(22, 112, 100)
+    }
+}
+
+fn plural_lines(n: usize) -> &'static str {
+    if n % 10 == 1 && n % 100 != 11 {
+        "строка"
+    } else if (2..=4).contains(&(n % 10)) && !(12..=14).contains(&(n % 100)) {
+        "строки"
+    } else {
+        "строк"
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LevelStyle {
+    time: Color32,
+    badge_fg: Color32,
+    badge_bg: Color32,
+    message: Color32,
+}
+
+fn level_badge(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Info => "ИНФО",
+        LogLevel::Ok => "ОК",
+        LogLevel::Model => "МОДЕЛЬ",
+        LogLevel::Warn => "ВАЖНО",
+        LogLevel::Error => "ОШИБКА",
+    }
+}
+
+fn level_style(level: LogLevel, dark: bool) -> LevelStyle {
+    if dark {
+        let time = Color32::from_rgb(108, 122, 126);
+        match level {
+            LogLevel::Info => LevelStyle {
+                time,
+                badge_fg: Color32::from_rgb(160, 176, 179),
+                badge_bg: Color32::from_rgba_unmultiplied(110, 130, 135, 40),
+                message: Color32::from_rgb(212, 222, 220),
+            },
+            LogLevel::Ok => LevelStyle {
+                time,
+                badge_fg: Color32::from_rgb(112, 212, 192),
+                badge_bg: Color32::from_rgba_unmultiplied(38, 145, 132, 64),
+                message: Color32::from_rgb(194, 232, 224),
+            },
+            LogLevel::Model => LevelStyle {
+                time,
+                badge_fg: Color32::from_rgb(142, 182, 246),
+                badge_bg: Color32::from_rgba_unmultiplied(70, 115, 195, 62),
+                message: Color32::from_rgb(208, 224, 248),
+            },
+            LogLevel::Warn => LevelStyle {
+                time,
+                badge_fg: Color32::from_rgb(240, 205, 125),
+                badge_bg: Color32::from_rgba_unmultiplied(177, 124, 35, 66),
+                message: Color32::from_rgb(238, 222, 178),
+            },
+            LogLevel::Error => LevelStyle {
+                time,
+                badge_fg: Color32::from_rgb(250, 152, 140),
+                badge_bg: Color32::from_rgba_unmultiplied(190, 72, 72, 74),
+                message: Color32::from_rgb(250, 196, 188),
+            },
+        }
+    } else {
+        let time = Color32::from_rgb(128, 138, 148);
+        match level {
+            LogLevel::Info => LevelStyle {
+                time,
+                badge_fg: Color32::from_rgb(95, 108, 118),
+                badge_bg: Color32::from_rgba_unmultiplied(100, 115, 128, 28),
+                message: Color32::from_rgb(45, 54, 62),
+            },
+            LogLevel::Ok => LevelStyle {
+                time,
+                badge_fg: Color32::from_rgb(22, 112, 100),
+                badge_bg: Color32::from_rgba_unmultiplied(38, 145, 132, 34),
+                message: Color32::from_rgb(22, 98, 88),
+            },
+            LogLevel::Model => LevelStyle {
+                time,
+                badge_fg: Color32::from_rgb(46, 86, 160),
+                badge_bg: Color32::from_rgba_unmultiplied(60, 105, 190, 30),
+                message: Color32::from_rgb(38, 75, 140),
+            },
+            LogLevel::Warn => LevelStyle {
+                time,
+                badge_fg: Color32::from_rgb(150, 98, 16),
+                badge_bg: Color32::from_rgba_unmultiplied(190, 135, 35, 42),
+                message: Color32::from_rgb(132, 88, 14),
+            },
+            LogLevel::Error => LevelStyle {
+                time,
+                badge_fg: Color32::from_rgb(175, 48, 48),
+                badge_bg: Color32::from_rgba_unmultiplied(200, 64, 64, 38),
+                message: Color32::from_rgb(160, 42, 42),
+            },
+        }
+    }
+}
+
+fn draw_log_row(ui: &mut egui::Ui, entry: &LogEntry, dark: bool) {
+    let width = ui.available_width();
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, LOG_ROW_HEIGHT), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let style = level_style(entry.level, dark);
+    {
+        let painter = ui.painter();
+        if matches!(entry.level, LogLevel::Warn | LogLevel::Error) {
+            painter.rect_filled(rect, 3.0, style.badge_bg.gamma_multiply(0.32));
+        }
+        painter.text(
+            egui::pos2(rect.left() + 4.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            format!(
+                "{:02}:{:02}:{:02}",
+                entry.time.0, entry.time.1, entry.time.2
+            ),
+            egui::FontId::monospace(10.0),
+            style.time,
+        );
+        let badge_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 62.0, rect.top() + 2.5),
+            egui::vec2(58.0, LOG_ROW_HEIGHT - 5.0),
+        );
+        painter.rect_filled(badge_rect, 3.0, style.badge_bg);
+        painter.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            level_badge(entry.level),
+            egui::FontId::monospace(9.5),
+            style.badge_fg,
+        );
+        let msg_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 128.0, rect.top()),
+            egui::pos2(rect.right(), rect.bottom()),
+        );
+        let text_painter = painter.with_clip_rect(msg_rect);
+        text_painter.text(
+            egui::pos2(msg_rect.left(), rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &entry.message,
+            egui::FontId::monospace(11.0),
+            style.message,
+        );
+    }
+    response.on_hover_text(entry.message.as_str());
+}
+
+fn sparkline(ui: &mut egui::Ui, values: &[f32], dark: bool) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(88.0, 18.0), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let accent = accent_color(dark);
+    let muted = accent.gamma_multiply(0.6);
+    let background = if dark {
+        Color32::from_rgb(31, 37, 40)
+    } else {
+        Color32::from_rgb(236, 241, 244)
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, background);
+    let max = values.iter().copied().fold(0.0f32, f32::max).max(0.001);
+    let count = values.len();
+    let gap = 1.0;
+    let bar_width = ((rect.width() - 4.0 - gap * (count.saturating_sub(1) as f32))
+        / count.max(1) as f32)
+        .max(1.0);
+    for (index, value) in values.iter().enumerate() {
+        let height = ((value / max) * (rect.height() - 4.0)).max(1.5);
+        let x = rect.left() + 2.0 + index as f32 * (bar_width + gap);
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(x, rect.bottom() - 2.0 - height),
+            egui::pos2((x + bar_width).min(rect.right() - 1.0), rect.bottom() - 2.0),
+        );
+        let color = if index + 1 == count { accent } else { muted };
+        painter.rect_filled(bar, 1.0, color);
+    }
+    let avg = values.iter().sum::<f32>() / count.max(1) as f32;
+    response.on_hover_text(format!(
+        "Скорость по батчам: средняя {avg:.1} стр/с, максимум {max:.1} стр/с"
+    ));
+}
+
+/// Локальное время HH:MM:SS (Windows: GetLocalTime, иначе UTC).
+fn local_hms() -> (u32, u32, u32) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTime);
+        }
+        let mut now = SystemTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        // SAFETY: GetLocalTime заполняет структуру SYSTEMTIME текущим локальным временем.
+        unsafe { GetLocalTime(&mut now) };
+        (now.hour as u32, now.minute as u32, now.second as u32)
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let day = secs % 86_400;
+        (
+            (day / 3600) as u32,
+            ((day % 3600) / 60) as u32,
+            (day % 60) as u32,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{local_hms, plural_lines};
+
+    #[test]
+    fn plural_lines_forms() {
+        assert_eq!(plural_lines(1), "строка");
+        assert_eq!(plural_lines(2), "строки");
+        assert_eq!(plural_lines(5), "строк");
+        assert_eq!(plural_lines(11), "строк");
+        assert_eq!(plural_lines(21), "строка");
+        assert_eq!(plural_lines(40), "строк");
+        assert_eq!(plural_lines(112), "строк");
+    }
+
+    #[test]
+    fn local_time_is_valid() {
+        let (hours, minutes, seconds) = local_hms();
+        assert!(hours < 24 && minutes < 60 && seconds < 60);
+    }
 }

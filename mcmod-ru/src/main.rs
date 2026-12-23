@@ -262,7 +262,7 @@ fn cli_run(
     let mut finished = false;
     for event in rx {
         match event {
-            translate::Event::Log(line) => println!("{line}"),
+            translate::Event::Log(line) => println!("{}", line.message),
             translate::Event::Progress(p) => {
                 let percent = (p.fraction() * 100.0) as usize;
                 if percent / 5 != last_percent / 5 {

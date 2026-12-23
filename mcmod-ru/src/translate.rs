@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::library::{self, Library, Origin};
-use crate::model::{ModEntry, Progress};
+use crate::model::{LogLevel, LogLine, ModEntry, Phase, Progress};
 use crate::pack::{PackSpec, pack_file_name, update_resource_pack, write_resource_pack};
 use crate::providers::{Translator, parse_translations, validate_translation};
 use crate::settings::{LibraryMode, Settings};
@@ -23,7 +23,7 @@ pub const PROMPT_VERSION: &str = "v2";
 
 #[derive(Debug)]
 pub enum Event {
-    Log(String),
+    Log(LogLine),
     Progress(Progress),
     Done(Outcome),
     Failed(String),
@@ -197,7 +197,19 @@ pub fn run_job(
 }
 
 fn log(tx: &Sender<Event>, message: impl Into<String>) {
-    let _ = tx.send(Event::Log(message.into()));
+    log_at(tx, LogLevel::Info, message);
+}
+
+fn log_at(tx: &Sender<Event>, level: LogLevel, message: impl Into<String>) {
+    let _ = tx.send(Event::Log(LogLine::new(level, message)));
+}
+
+/// Переключает этап и сразу шлёт прогресс в UI (строка статуса обновляется мгновенно).
+fn begin_phase(tx: &Sender<Event>, progress: &mut Progress, phase: Phase) {
+    progress.phase = phase;
+    progress.phase_started = Some(std::time::Instant::now());
+    progress.phase_deadline = None;
+    let _ = tx.send(Event::Progress(progress.clone()));
 }
 
 fn glossary_hash(glossary: &str) -> Option<String> {
@@ -273,7 +285,11 @@ fn flush_library(
                     );
                 }
             }
-            Err(err) => log(tx, format!("Не удалось записать библиотеку: {err:#}")),
+            Err(err) => log_at(
+                tx,
+                LogLevel::Error,
+                format!("Не удалось записать библиотеку: {err:#}"),
+            ),
         }
     }
     pending.clear();
@@ -349,8 +365,9 @@ fn run_job_inner(
     // 2. Что нужно перевести.
     let glossary = read_glossary(&settings.glossary_path);
     let mut cache = Cache::open(&model, &glossary);
-    log(
+    log_at(
         tx,
+        LogLevel::Model,
         format!("Кэш переводов: {} строк · модель: {model}", cache.len()),
     );
 
@@ -371,8 +388,9 @@ fn run_job_inner(
                 Some(lib)
             }
             Err(err) => {
-                log(
+                log_at(
                     tx,
+                    LogLevel::Warn,
                     format!("Библиотека недоступна, продолжаю без неё: {err:#}"),
                 );
                 None
@@ -413,7 +431,11 @@ fn run_job_inner(
                     );
                 }
                 Ok(_) => {}
-                Err(err) => log(tx, format!("Миграция старого кэша пропущена: {err:#}")),
+                Err(err) => log_at(
+                    tx,
+                    LogLevel::Warn,
+                    format!("Миграция старого кэша пропущена: {err:#}"),
+                ),
             }
         }
     }
@@ -445,8 +467,9 @@ fn run_job_inner(
                         Ok((written, skipped, rejected)) => {
                             harvested += written;
                             if rejected > 0 {
-                                log(
+                                log_at(
                                     tx,
+                                    LogLevel::Warn,
                                     format!(
                                         "Harvest {}: отброшено {} записей",
                                         mod_entry.mod_id, rejected
@@ -455,8 +478,9 @@ fn run_job_inner(
                             }
                             let _ = skipped;
                         }
-                        Err(err) => log(
+                        Err(err) => log_at(
                             tx,
+                            LogLevel::Warn,
                             format!("Harvest {} пропущен: {err:#}", mod_entry.mod_id),
                         ),
                     }
@@ -516,8 +540,9 @@ fn run_job_inner(
                                 Ok((written, _, rejected)) => {
                                     pack_harvested += written;
                                     if rejected > 0 {
-                                        log(
+                                        log_at(
                                             tx,
+                                            LogLevel::Warn,
                                             format!(
                                                 "Harvest pack {}: отброшено {} записей",
                                                 namespace, rejected
@@ -525,8 +550,9 @@ fn run_job_inner(
                                         );
                                     }
                                 }
-                                Err(err) => log(
+                                Err(err) => log_at(
                                     tx,
+                                    LogLevel::Warn,
                                     format!("Harvest pack {namespace} пропущен: {err:#}"),
                                 ),
                             }
@@ -627,8 +653,9 @@ fn run_job_inner(
         if total > limit {
             queue.truncate(limit);
             total = queue.len();
-            log(
+            log_at(
                 tx,
+                LogLevel::Warn,
                 format!("Ограничение отладки: перевожу только {total} строк"),
             );
         }
@@ -657,21 +684,42 @@ fn run_job_inner(
     let mut broken = 0usize;
     let mut empty = 0usize;
     let mut report_entries: Vec<TranslationReportEntry> = Vec::new();
+    let mut progress = Progress {
+        total,
+        done: 0,
+        label: if total > 0 {
+            String::from("подготовка")
+        } else {
+            String::from("сборка ресурспака")
+        },
+        started: Some(std::time::Instant::now()),
+        progress_dir: settings.progress_dir.clone(),
+        phase: if total > 0 {
+            Phase::Prepare
+        } else {
+            Phase::Build
+        },
+        phase_started: Some(std::time::Instant::now()),
+        model: model.clone(),
+        max_attempts: 3,
+        cache_hits,
+        library_hits,
+        skipped,
+        ..Default::default()
+    };
+    let _ = tx.send(Event::Progress(progress.clone()));
+
     if total > 0 {
         let translator = Translator::new(settings, &glossary);
-        log(tx, format!("Провайдер: {}", translator.describe()));
-
-        let mut progress = Progress {
-            total,
-            done: 0,
-            label: String::from("подготовка"),
-            started: Some(std::time::Instant::now()),
-            progress_dir: settings.progress_dir.clone(),
-        };
-        let _ = tx.send(Event::Progress(progress.clone()));
+        log_at(
+            tx,
+            LogLevel::Model,
+            format!("Провайдер: {}", translator.describe()),
+        );
         let _ = progress.save();
 
         let batches = make_batches(&queue, settings.batch_size.max(1), 4200);
+        progress.batch_total = batches.len();
         let mut retry_requests = 0usize;
         let mut recovered = 0usize;
         let mut lost = 0usize;
@@ -683,11 +731,30 @@ fn run_job_inner(
                 return Ok(None);
             }
 
+            let batch_started = std::time::Instant::now();
+            let lost_before = lost;
+            let recovered_before = recovered;
             let texts: Vec<String> = batch.iter().map(|i| queue[*i].clone()).collect();
             let protected: Vec<(String, Vec<String>)> = texts.iter().map(|t| protect(t)).collect();
             let payload: Vec<String> = protected.iter().map(|p| p.0.clone()).collect();
             let prompt = build_prompt(&payload);
             let schema = response_schema(payload.len());
+
+            progress.batch_index = batch_index + 1;
+            progress.batch_size = batch.len();
+            progress.label = short(&texts[0]);
+            log_at(
+                tx,
+                LogLevel::Model,
+                format!(
+                    "Батч {}/{} → {}: {} строк · «{}»",
+                    batch_index + 1,
+                    batches.len(),
+                    model,
+                    batch.len(),
+                    progress.label
+                ),
+            );
 
             let mut completed = None;
             for attempt in 0..=2 {
@@ -696,6 +763,8 @@ fn run_job_inner(
                     flush_library(library.as_mut(), &mut pending_library, tx);
                     return Ok(None);
                 }
+                progress.attempt = attempt as u32 + 1;
+                begin_phase(tx, &mut progress, Phase::Request);
                 match translator.complete(&prompt, Some(&schema)) {
                     Ok(raw) => {
                         completed = Some(raw);
@@ -704,7 +773,17 @@ fn run_job_inner(
                     Err(err) => {
                         cache.flush();
                         flush_library(library.as_mut(), &mut pending_library, tx);
-                        log(tx, format!("Ошибка запроса: {err:#}"));
+                        log_at(
+                            tx,
+                            LogLevel::Error,
+                            format!(
+                                "Ошибка запроса (батч {}/{}, попытка {}/{}): {err:#}",
+                                batch_index + 1,
+                                batches.len(),
+                                attempt + 1,
+                                progress.max_attempts
+                            ),
+                        );
                         let api = err.downcast_ref::<crate::providers::ApiError>();
                         // 401/404 и прочие 4xx повтором не лечатся, 429 — лечится.
                         let fatal =
@@ -713,14 +792,23 @@ fn run_job_inner(
                             break;
                         }
                         let delay = api.and_then(|e| e.retry_after).unwrap_or(2u64 << attempt);
-                        log(tx, format!("Повтор через {delay} с"));
-                        std::thread::sleep(std::time::Duration::from_secs(delay.min(60)));
+                        let wait = delay.min(60);
+                        log_at(tx, LogLevel::Warn, format!("Повтор через {delay} с"));
+                        progress.phase = Phase::RetryWait;
+                        progress.phase_started = Some(std::time::Instant::now());
+                        progress.phase_deadline = Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_secs(wait),
+                        );
+                        let _ = tx.send(Event::Progress(progress.clone()));
+                        std::thread::sleep(std::time::Duration::from_secs(wait));
                     }
                 }
             }
 
             match completed {
                 Some(raw) => {
+                    begin_phase(tx, &mut progress, Phase::Verify);
                     let parsed = parse_translations(&raw, &payload);
                     let mut resolved: Vec<Option<String>> = Vec::with_capacity(batch.len());
                     let mut reasons: Vec<Miss> = Vec::with_capacity(batch.len());
@@ -740,8 +828,9 @@ fn run_job_inner(
                     if resolved.iter().any(Option::is_none) {
                         let count =
                             |kind: Miss| reasons.iter().filter(|reason| **reason == kind).count();
-                        log(
+                        log_at(
                             tx,
+                            LogLevel::Warn,
                             format!(
                                 "Частичный ответ: {}/{} строк (нет в ответе: {}, битые маркеры: {}, пусто: {}, осталось английским: {}) — дозапрашиваю",
                                 resolved.iter().filter(|slot| slot.is_some()).count(),
@@ -763,6 +852,7 @@ fn run_job_inner(
                         let retry_sources: Vec<String> =
                             pending.iter().map(|i| queue[batch[*i]].clone()).collect();
                         retry_requests += 1;
+                        begin_phase(tx, &mut progress, Phase::Recover);
                         let second = request_many(&translator, &retry_sources);
                         for (position, result) in pending.iter().copied().zip(second) {
                             match result {
@@ -786,8 +876,9 @@ fn run_job_inner(
                             .map(|(position, _)| position)
                             .collect();
                         if !left.is_empty() {
-                            log(
+                            log_at(
                                 tx,
+                                LogLevel::Warn,
                                 format!(
                                     "Дозапрос не помог для {} строк — пробую по одной",
                                     left.len()
@@ -810,6 +901,7 @@ fn run_job_inner(
                         }
                     }
 
+                    begin_phase(tx, &mut progress, Phase::Save);
                     for (position, slot) in resolved.into_iter().enumerate() {
                         let source = &queue[batch[position]];
                         match slot {
@@ -853,8 +945,9 @@ fn run_job_inner(
                                         });
                                     }
                                 }
-                                log(
+                                log_at(
                                     tx,
+                                    LogLevel::Warn,
                                     format!(
                                         "Строка осталась без перевода ({}): {}",
                                         miss_label(reason),
@@ -868,8 +961,10 @@ fn run_job_inner(
                 }
                 None => {
                     // Батч не удался: строки уходят в отчёт, остальные моды переводим дальше.
-                    log(
+                    begin_phase(tx, &mut progress, Phase::Save);
+                    log_at(
                         tx,
+                        LogLevel::Error,
                         format!(
                             "Батч из {} строк пропущен из-за ошибок запроса",
                             batch.len()
@@ -895,11 +990,50 @@ fn run_job_inner(
                 }
             }
 
+            let batch_secs = batch_started.elapsed().as_secs_f64();
+            let lost_batch = lost - lost_before;
+            let recovered_batch = recovered - recovered_before;
+            progress.translated_now = translated_now;
+            progress.retries = retry_requests;
+            progress.recovered = recovered;
+            progress.lost = lost;
             progress.label = batch
                 .first()
                 .and_then(|i| queue.get(*i))
                 .map(|t| short(t))
                 .unwrap_or_default();
+            let batch_note = if recovered_batch > 0 {
+                format!(" · дозапрос +{recovered_batch}")
+            } else {
+                String::new()
+            };
+            if lost_batch == 0 {
+                log_at(
+                    tx,
+                    LogLevel::Ok,
+                    format!(
+                        "Батч {}/{} · {}/{} строк · {:.1} с{batch_note}",
+                        batch_index + 1,
+                        batches.len(),
+                        batch.len(),
+                        batch.len(),
+                        batch_secs
+                    ),
+                );
+            } else {
+                log_at(
+                    tx,
+                    LogLevel::Warn,
+                    format!(
+                        "Батч {}/{} · переведено {}/{} строк · без перевода {lost_batch} · {:.1} с{batch_note}",
+                        batch_index + 1,
+                        batches.len(),
+                        batch.len() - lost_batch,
+                        batch.len(),
+                        batch_secs
+                    ),
+                );
+            }
             let _ = tx.send(Event::Progress(progress.clone()));
             let _ = progress.save();
             if batch_index % 5 == 4 {
@@ -919,6 +1053,12 @@ fn run_job_inner(
         cache.flush();
         flush_library(library.as_mut(), &mut pending_library, tx);
     }
+
+    progress.phase = Phase::Build;
+    progress.phase_started = Some(std::time::Instant::now());
+    progress.phase_deadline = None;
+    progress.label = String::from("сборка ресурспака");
+    let _ = tx.send(Event::Progress(progress.clone()));
 
     // 3. Собираем итоговые локализации.
     let pack_name = if settings.auto_pack_name || settings.pack_name.trim().is_empty() {
@@ -993,8 +1133,9 @@ fn run_job_inner(
                                         manual_back += 1;
                                     }
                                     if rejected > 0 {
-                                        log(
+                                        log_at(
                                             tx,
+                                            LogLevel::Warn,
                                             format!(
                                                 "Ручная правка не записана в библиотеку (отброшено {rejected}): {}",
                                                 short(source)
@@ -1002,8 +1143,9 @@ fn run_job_inner(
                                         );
                                     }
                                 }
-                                Err(err) => log(
+                                Err(err) => log_at(
                                     tx,
+                                    LogLevel::Error,
                                     format!("Не удалось записать ручную правку: {err:#}"),
                                 ),
                             }
@@ -1022,8 +1164,9 @@ fn run_job_inner(
     let pack_path = if let Some(target) = settings.pack_path() {
         let path =
             update_resource_pack(&target, &out, crate::pack::format_for(settings.pack_format))?;
-        log(
+        log_at(
             tx,
+            LogLevel::Ok,
             format!(
                 "Дописан в готовый ресурспак: {} · namespace: {} · строк: {}",
                 path.display(),
@@ -1055,8 +1198,9 @@ fn run_job_inner(
             }
         }
         settings.last_pack_path = Some(target_path);
-        log(
+        log_at(
             tx,
+            LogLevel::Ok,
             format!(
                 "Ресурспак собран: {} · namespace: {} · строк: {}",
                 path.display(),
@@ -1075,8 +1219,9 @@ fn run_job_inner(
             // options.txt содержит только имена паков из resourcepacks: включать
             // туда пак, лежащий в другой папке, бессмысленно.
             if pack_path.parent() != Some(root.join("resourcepacks").as_path()) {
-                log(
+                log_at(
                     tx,
+                    LogLevel::Warn,
                     format!(
                         "Пак лежит вне {} — в options.txt не включаю",
                         root.join("resourcepacks").display()
@@ -1084,9 +1229,14 @@ fn run_job_inner(
                 );
             } else {
                 match crate::game::enable_resourcepack(&root, &pack_path) {
-                    Ok(()) => log(tx, format!("Ресурспак включён в {}", options.display())),
-                    Err(err) => log(
+                    Ok(()) => log_at(
                         tx,
+                        LogLevel::Ok,
+                        format!("Ресурспак включён в {}", options.display()),
+                    ),
+                    Err(err) => log_at(
+                        tx,
+                        LogLevel::Error,
                         format!("Не удалось включить ресурспак в options.txt: {err:#}"),
                     ),
                 }
@@ -1112,15 +1262,20 @@ fn run_job_inner(
                     Some(path)
                 }
                 Err(err) => {
-                    log(
+                    log_at(
                         tx,
+                        LogLevel::Error,
                         format!("Не удалось сохранить отчёт о пропусках: {err:#}"),
                     );
                     None
                 }
             },
             Err(err) => {
-                log(tx, format!("Не удалось создать отчёт о пропусках: {err:#}"));
+                log_at(
+                    tx,
+                    LogLevel::Error,
+                    format!("Не удалось создать отчёт о пропусках: {err:#}"),
+                );
                 None
             }
         }
@@ -1134,8 +1289,9 @@ fn run_job_inner(
                     .to_string(),
             );
         } else {
-            log(
+            log_at(
                 tx,
+                LogLevel::Warn,
                 format!(
                     "Папка игры рядом с mods не найдена — пак сохранён в {}. Скопируйте его в resourcepacks вручную.",
                     out_dir.display()

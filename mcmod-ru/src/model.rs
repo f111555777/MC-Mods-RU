@@ -89,6 +89,46 @@ pub struct ScanReport {
     pub jars_without_lang: usize,
 }
 
+/// Уровень записи журнала (используется и для всплывающих уведомлений).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogLevel {
+    #[default]
+    Info,
+    Ok,
+    Model,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogLine {
+    pub level: LogLevel,
+    pub message: String,
+}
+
+impl LogLine {
+    pub fn new(level: LogLevel, message: impl Into<String>) -> Self {
+        Self {
+            level,
+            message: message.into(),
+        }
+    }
+}
+
+/// Этап работы, который показывается в живой строке статуса.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Prepare,
+    Request,
+    RetryWait,
+    Verify,
+    Recover,
+    Save,
+    Build,
+}
+
 /// Прогресс перевода с сохранением в файл.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Progress {
@@ -99,6 +139,41 @@ pub struct Progress {
     pub started: Option<std::time::Instant>,
     /// Папка, в которую записываем прогресс.
     pub progress_dir: Option<PathBuf>,
+
+    // Живые данные для строки статуса: в progress.json не пишутся.
+    #[serde(skip)]
+    pub phase: Phase,
+    #[serde(skip)]
+    pub phase_started: Option<std::time::Instant>,
+    #[serde(skip)]
+    pub phase_deadline: Option<std::time::Instant>,
+    /// Номер текущего батча (с 1; 0 — батчи ещё не начались).
+    #[serde(skip)]
+    pub batch_index: usize,
+    #[serde(skip)]
+    pub batch_total: usize,
+    #[serde(skip)]
+    pub batch_size: usize,
+    #[serde(skip)]
+    pub model: String,
+    #[serde(skip)]
+    pub attempt: u32,
+    #[serde(skip)]
+    pub max_attempts: u32,
+    #[serde(skip)]
+    pub translated_now: usize,
+    #[serde(skip)]
+    pub retries: usize,
+    #[serde(skip)]
+    pub recovered: usize,
+    #[serde(skip)]
+    pub lost: usize,
+    #[serde(skip)]
+    pub cache_hits: usize,
+    #[serde(skip)]
+    pub library_hits: usize,
+    #[serde(skip)]
+    pub skipped: usize,
 }
 
 impl Progress {

@@ -91,7 +91,7 @@ pub struct Settings {
     pub glossary_path: String,
     /// Копировать готовый ресурспак в <игра>/resourcepacks.
     pub install_to_game: bool,
-    /// Добавить ресурс-пак в options.txt только по явному подтверждению.
+    /// Сразу включить ресурспак: дописать его в options.txt игры.
     pub enable_resourcepack: bool,
     /// Тёмная тема интерфейса.
     pub dark_theme: bool,

@@ -88,6 +88,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_pack_path: Option<PathBuf>,
     pub pack_format: u32,
+    /// Автоопределение pack_format по версии игры (отключается при ручном выборе).
+    pub auto_format: bool,
     /// Сразу включить ресурспак: дописать его в options.txt игры.
     pub enable_resourcepack: bool,
     /// Тёмная тема интерфейса.
@@ -134,6 +136,7 @@ impl Default for Settings {
             auto_pack_name: true,
             last_pack_path: None,
             pack_format: 15,
+            auto_format: true,
             enable_resourcepack: false,
             dark_theme: true,
             max_strings: None,

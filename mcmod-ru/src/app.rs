@@ -88,8 +88,6 @@ pub struct App {
     sort_key: SortKey,
     sort_asc: bool,
     pack_path_edited: bool,
-    /// Формат версии не переопределять автоопределением.
-    auto_format: bool,
     checking: bool,
     scan_generation: u64,
     conflict_warnings: Vec<String>,
@@ -132,7 +130,6 @@ impl App {
             sort_key: SortKey::Name,
             sort_asc: true,
             pack_path_edited: false,
-            auto_format: true,
             checking: false,
             scan_generation: 0,
             conflict_warnings: Vec::new(),
@@ -209,7 +206,7 @@ impl App {
     }
 
     fn apply_detected_version(&mut self) {
-        if !self.auto_format {
+        if !self.settings.auto_format {
             return;
         }
         let Some(game_dir) = game::game_dir(&self.settings.mods_dir) else {
@@ -1013,7 +1010,7 @@ impl App {
                                         .changed()
                                     {
                                         // Ручной выбор версии не должен откатываться автоопределением.
-                                        self.auto_format = false;
+                                        self.settings.auto_format = false;
                                     }
                                 }
                             });

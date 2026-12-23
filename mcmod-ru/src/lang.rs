@@ -56,7 +56,10 @@ pub fn parse_legacy_lang(text: &str) -> Vec<(String, String)> {
         if key.is_empty() {
             continue;
         }
-        out.push((key.to_string(), value.to_string()));
+        let value = value
+            .replace("\\n", "\n")
+            .replace("\\r", "\r");
+        out.push((key.to_string(), value));
     }
     out
 }
@@ -94,9 +97,9 @@ pub fn decode_text(bytes: &[u8]) -> String {
 pub fn to_legacy_lang(entries: &[(String, String)]) -> String {
     let mut text = String::new();
     for (key, value) in entries {
-        text.push_str(key);
+        text.push_str(&key.replace('\n', "\\n").replace('\r', "\\r"));
         text.push('=');
-        text.push_str(value);
+        text.push_str(&value.replace('\n', "\\n").replace('\r', "\\r"));
         text.push('\n');
     }
     text

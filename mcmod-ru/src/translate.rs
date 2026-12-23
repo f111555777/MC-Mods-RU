@@ -670,7 +670,7 @@ fn run_job_inner(
     let mut translated_now = 0usize;
     let mut fresh: HashMap<String, String> = HashMap::new();
     let mut pending_library: Vec<library::GlobalInput> = Vec::new();
-    let mut manual_back = 0usize;
+    let manual_back = 0usize;
     let mut untranslated = 0usize;
     let mut missing = 0usize;
     let mut broken = 0usize;
@@ -1091,7 +1091,7 @@ fn run_job_inner(
                 )
             };
             let manual = previous.get(ns).and_then(|m| m.get(key));
-            let (value, manual_override) = match generated {
+            let (value, _manual_override) = match generated {
                 Some(value) => match manual {
                     Some(manual) if *manual != value => (manual.clone(), Some(manual.clone())),
                     _ => (value, None),
@@ -1101,51 +1101,10 @@ fn run_job_inner(
                     None => continue,
                 },
             };
-            let write_manual = manual_override.is_some()
-                && key_sources
-                    .get(&(ns.clone(), key.clone()))
-                    .is_some_and(|locations| locations.len() == 1)
-                && library.is_some();
-            if let Some(target) = manual_override {
-                if write_manual {
-                    if let Some(locations) = key_sources.get(&(ns.clone(), key.clone())) {
-                        let (_, _, source) = &locations[0];
-                        let inputs = [library::GlobalInput {
-                            source: source.clone(),
-                            target: target.clone(),
-                            origin: Origin::Manual,
-                            model: None,
-                            prompt_version: None,
-                            glossary_hash: None,
-                        }];
-                        if let Some(library) = library.as_mut() {
-                            match library.put_global_batch(&inputs) {
-                                Ok((written, _, rejected)) => {
-                                    if written > 0 {
-                                        manual_back += 1;
-                                    }
-                                    if rejected > 0 {
-                                        log_at(
-                                            tx,
-                                            LogLevel::Warn,
-                                            format!(
-                                                "Ручная правка не записана в библиотеку (отброшено {rejected}): {}",
-                                                short(source)
-                                            ),
-                                        );
-                                    }
-                                }
-                                Err(err) => log_at(
-                                    tx,
-                                    LogLevel::Error,
-                                    format!("Не удалось записать ручную правку: {err:#}"),
-                                ),
-                            }
-                        }
-                    }
-                    fresh.insert(src.clone(), target);
-                }
-            }
+            // Значения из предыдущего пака используются в выходном ресурспаке
+            // (сохраняют ручную правку пользователя), но не записываются в
+            // библиотеку как Origin::Manual: старое машинное вычисление из
+            // прошлого пака не является явной правкой пользователя.
             slot.insert(key.clone(), value);
         }
         if !slot.is_empty() {

@@ -9,6 +9,7 @@ use anyhow::Context;
 use regex::Regex;
 
 /// Варианты `pack_format` для выпадающего списка «Версия игры».
+/// Точные номера для версий новее 1.21.8 нужно сверить с официальной документацией/вики Minecraft.
 pub const PACK_FORMATS: &[(u32, &str)] = &[
     (3, "1.12.2"),
     (5, "1.16–1.16.1"),
@@ -28,6 +29,7 @@ pub const PACK_FORMATS: &[(u32, &str)] = &[
     (55, "1.21.5"),
     (63, "1.21.6"),
     (64, "1.21.7–1.21.8"),
+    (65, "1.21.9–1.21.10"),
 ];
 
 /// Папка игры — сама `mods_dir` или её родитель, если рядом есть её признаки.
@@ -124,32 +126,43 @@ pub fn detect_version(game_dir: &Path) -> Option<String> {
 /// `pack_format` по версии игры. `None` — версия неизвестна таблице.
 pub fn pack_format_for(version: &str) -> Option<u32> {
     let parts: Vec<u32> = version.split('.').filter_map(|p| p.parse().ok()).collect();
-    if parts.len() < 2 || parts[0] != 1 {
+    if parts.is_empty() {
         return None;
     }
-    let minor = parts[1];
-    let patch = parts.get(2).copied().unwrap_or(0);
-    Some(match (minor, patch) {
-        (12, _) => 3,
-        (16, 0..=1) => 5,
-        (16, _) => 6,
-        (17, _) => 7,
-        (18, _) => 8,
-        (19, 0..=2) => 9,
-        (19, 3) => 12,
-        (19, 4) => 13,
-        (20, 0..=1) => 15,
-        (20, 2) => 18,
-        (20, 3..=4) => 22,
-        (20, 5..=6) => 32,
-        (21, 0..=1) => 34,
-        (21, 2..=3) => 42,
-        (21, 4) => 46,
-        (21, 5) => 55,
-        (21, 6) => 63,
-        (21, 7..=8) => 64,
-        _ => return None,
-    })
+    let major = parts[0];
+    // Новая схемы версий Minecraft (26.x и новее): pack_format пока не определён.
+    if major == 1 {
+        if parts.len() < 2 {
+            return None;
+        }
+        let minor = parts[1];
+        let patch = parts.get(2).copied().unwrap_or(0);
+        Some(match (minor, patch) {
+            (12, _) => 3,
+            (16, 0..=1) => 5,
+            (16, _) => 6,
+            (17, _) => 7,
+            (18, _) => 8,
+            (19, 0..=2) => 9,
+            (19, 3) => 12,
+            (19, 4) => 13,
+            (20, 0..=1) => 15,
+            (20, 2) => 18,
+            (20, 3..=4) => 22,
+            (20, 5..=6) => 32,
+            (21, 0..=1) => 34,
+            (21, 2..=3) => 42,
+            (21, 4) => 46,
+            (21, 5) => 55,
+            (21, 6) => 63,
+            (21, 7..=8) => 64,
+            (21, 9..=10) => 65,
+            _ => return None,
+        })
+    } else {
+        // Версии 26.x+: scheme не определён, возвращаем None (нужна сверка с документацией).
+        None
+    }
 }
 
 fn from_latest_log(game_dir: &Path) -> Option<String> {
@@ -232,8 +245,13 @@ fn from_launcher_profiles(game_dir: &Path) -> Option<String> {
 }
 
 fn extract_version(text: &str) -> Option<String> {
-    let re = Regex::new(r"\b1\.\d+(?:\.\d+)?\b").ok()?;
-    re.find(text).map(|m| m.as_str().to_string())
+    // Сначала ищем классические версии Minecraft (1.x.x), затем новые схемы (26.x и т.п.).
+    let re_mc = Regex::new(r"\b1\.\d+(?:\.\d+)?\b").ok()?;
+    if let Some(m) = re_mc.find(text) {
+        return Some(m.as_str().to_string());
+    }
+    let re_any = Regex::new(r"\b\d+\.\d+(?:\.\d+)?\b").ok()?;
+    re_any.find(text).map(|m| m.as_str().to_string())
 }
 
 fn read_head_tail(path: &Path, max: u64) -> Option<String> {

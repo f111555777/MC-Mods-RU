@@ -300,8 +300,17 @@ fn run_job_inner(
         anyhow::bail!("в настройках не указана модель");
     }
 
-    // Куда писать пак — считаем заранее, чтобы проверить пути до перевода.
-    let out_dir = PathBuf::from(&settings.out_dir);
+    // Валидация путей перед началом перевода.
+    if settings.existing_pack && settings.pack_path().is_none() {
+        anyhow::bail!(
+            "включён режим «Учитывать готовый ресурспак», но путь к ресурспаку не указан — выберите zip или снимите галочку"
+        );
+    }
+    let out_dir = settings.out_dir.trim();
+    if out_dir.is_empty() {
+        anyhow::bail!("не указана папка вывода ресурспака");
+    }
+    let out_dir = PathBuf::from(out_dir);
 
     // Preflight: минуты перевода не должны заканчиваться ошибкой пути.
     if let Some(target) = settings.pack_path() {

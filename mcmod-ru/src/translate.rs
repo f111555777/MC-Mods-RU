@@ -1177,19 +1177,33 @@ fn run_job_inner(
     };
 
     if settings.enable_resourcepack {
-        if let Some(root) = (!settings.instance_root.trim().is_empty())
-            .then(|| PathBuf::from(settings.instance_root.trim()))
-        {
+        let root = settings.instance_root.trim();
+        if root.is_empty() {
+            log_at(
+                tx,
+                LogLevel::Warn,
+                "«Сразу включить ресурспак» включён, но папка установки игры не задана — пак не будет прописан в options.txt",
+            );
+        } else {
+            let root = PathBuf::from(root);
             let options = root.join("options.txt");
             // options.txt содержит только имена паков из resourcepacks: включать
-            // туда пак, лежащий в другой папке, бессмысленно.
-            if pack_path.parent() != Some(root.join("resourcepacks").as_path()) {
+            // туда пак, лежащий в другой папке, бессмысленно. Сравниваем канонические
+            // пути с fallback на лексическое сравнение (папка может не существовать).
+            let pack_parent = pack_path.parent();
+            let expected_parent = root.join("resourcepacks");
+            let same_parent = pack_parent
+                .and_then(|p| p.canonicalize().ok())
+                .zip(expected_parent.canonicalize().ok())
+                .map(|(a, b)| a == b)
+                .unwrap_or_else(|| pack_parent == Some(expected_parent.as_path()));
+            if !same_parent {
                 log_at(
                     tx,
                     LogLevel::Warn,
                     format!(
                         "Пак лежит вне {} — в options.txt не включаю",
-                        root.join("resourcepacks").display()
+                        expected_parent.display()
                     ),
                 );
             } else {

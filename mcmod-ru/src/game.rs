@@ -109,7 +109,11 @@ pub fn enable_resourcepack(root: &Path, pack_path: &Path) -> anyhow::Result<()> 
             format!("не удалось сохранить резервную копию {}", backup.display())
         })?;
     }
-    fs::write(&options, text).with_context(|| format!("не удалось обновить {}", options.display()))
+    // Атомарная запись tmp+rename: обрыв посреди записи не оставит битый options.txt.
+    let tmp = root.join("options.txt.mcmod-ru.tmp");
+    fs::write(&tmp, &text).with_context(|| format!("не удалось записать {}", tmp.display()))?;
+    fs::rename(&tmp, &options)
+        .with_context(|| format!("не удалось заменить {}", options.display()))
 }
 
 pub fn resourcepacks_dir(mods_dir: &str) -> Option<PathBuf> {

@@ -13,10 +13,11 @@ use sha2::{Digest, Sha256};
 use crate::library::{self, Library, Origin};
 use crate::model::{LogLevel, LogLine, ModEntry, Phase, Progress};
 use crate::pack::{PackSpec, pack_file_name, update_resource_pack, write_resource_pack};
-use crate::providers::{Translator, parse_translations, validate_translation};
+use crate::providers::{Translator, parse_translations, translation_valid, validate_translation};
 use crate::settings::{LibraryMode, Settings};
 use crate::text::{
-    is_mostly_code, needs_translation, protect, restore, strip_tokens, tokens_balanced,
+    has_token_artifacts, is_mostly_code, looks_truncated, needs_translation, protect, restore,
+    restore_formatting, strip_tokens, tokens_balanced,
 };
 
 pub const PROMPT_VERSION: &str = "v2";
@@ -53,6 +54,7 @@ pub struct Outcome {
     pub untranslated: usize,
     pub missing: usize,
     pub broken: usize,
+    pub truncated: usize,
     pub empty: usize,
     pub report_path: Option<PathBuf>,
 }
@@ -115,7 +117,7 @@ impl Cache {
     /// плейсхолдеров — такие записи не отдаём, строку переведём заново.
     pub fn get_valid(&self, text: &str) -> Option<&String> {
         self.get(text)
-            .filter(|value| tokens_balanced(text, value) && validate_translation(text, value))
+            .filter(|value| translation_valid(text, value))
     }
 
     pub fn put(&mut self, text: &str, translation: &str) {
@@ -232,11 +234,12 @@ fn resolve_translation(
         if let Some(entry) =
             library.lookup_valid(source, mod_id, namespace, key, mode)
         {
-            return Some((HitKind::Library, entry.target_text));
+            // Старые записи могли сохраниться без цветовых кодов — возвращаем их.
+            return Some((HitKind::Library, restore_formatting(source, &entry.target_text)));
         }
     }
     if let Some(value) = cache.get_valid(source) {
-        return Some((HitKind::Cache, value.clone()));
+        return Some((HitKind::Cache, restore_formatting(source, value)));
     }
     None
 }
@@ -683,6 +686,7 @@ fn run_job_inner(
     let mut untranslated = 0usize;
     let mut missing = 0usize;
     let mut broken = 0usize;
+    let mut truncated = 0usize;
     let mut empty = 0usize;
     let mut report_entries: Vec<TranslationReportEntry> = Vec::new();
     let mut progress = Progress {
@@ -833,12 +837,13 @@ fn run_job_inner(
                             tx,
                             LogLevel::Warn,
                             format!(
-                                "Частичный ответ: {}/{} строк (нет в ответе: {}, битые маркеры: {}, пусто: {}, осталось английским: {}) — дозапрашиваю",
+                                "Частичный ответ: {}/{} строк (нет в ответе: {}, битые маркеры: {}, пусто: {}, обрыв: {}, осталось английским: {}) — дозапрашиваю",
                                 resolved.iter().filter(|slot| slot.is_some()).count(),
                                 batch.len(),
                                 count(Miss::Absent),
                                 count(Miss::Broken),
                                 count(Miss::Empty),
+                                count(Miss::Truncated),
                                 count(Miss::Untranslated),
                             ),
                         );
@@ -933,6 +938,7 @@ fn run_job_inner(
                                     Miss::Untranslated => untranslated += 1,
                                     Miss::Absent => missing += 1,
                                     Miss::Broken => broken += 1,
+                                    Miss::Truncated => truncated += 1,
                                     Miss::Empty => empty += 1,
                                 }
                                 if let Some(locations) = source_locations.get(source) {
@@ -1285,6 +1291,7 @@ fn run_job_inner(
         untranslated,
         missing,
         broken,
+        truncated,
         empty,
         report_path,
     }))
@@ -1300,6 +1307,7 @@ fn miss_label(reason: Miss) -> &'static str {
     match reason {
         Miss::Absent => "нет в ответе",
         Miss::Broken => "битые маркеры",
+        Miss::Truncated => "обрыв перевода",
         Miss::Empty => "пустой ответ",
         Miss::Untranslated => "осталось на исходном языке",
     }
@@ -1348,7 +1356,7 @@ fn build_prompt(strings: &[String]) -> String {
 }
 
 /// Почему строка не получила перевод.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Miss {
     /// Модель не вернула ключ.
     Absent,
@@ -1358,12 +1366,16 @@ enum Miss {
     Empty,
     /// Модель вернула исходник без перевода.
     Untranslated,
+    /// Перевод оборван: хвостовой пробел, потерянные цифры, висячий предлог.
+    Truncated,
 }
 
 /// Проверяет один ответ модели: маркеры, пустоту и качество перевода.
 fn judge(slot: Option<String>, source: &str, tokens: &[String]) -> Result<String, Miss> {
     let text = slot.ok_or(Miss::Absent)?;
     let restored = restore(&text, tokens).ok_or(Miss::Broken)?;
+    // Цветовые коды `§x` не входят в маркеры: переносим их из исходника.
+    let restored = restore_formatting(source, &restored);
     if restored.trim().is_empty() {
         return Err(Miss::Empty);
     }
@@ -1372,6 +1384,9 @@ fn judge(slot: Option<String>, source: &str, tokens: &[String]) -> Result<String
     }
     if !validate_translation(source, &restored) {
         return Err(Miss::Untranslated);
+    }
+    if has_token_artifacts(&restored) || looks_truncated(source, &restored) {
+        return Err(Miss::Truncated);
     }
     Ok(restored)
 }
@@ -1414,11 +1429,101 @@ fn response_schema(count: usize) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use super::cache_salt;
+    use super::*;
 
     #[test]
     fn cache_salt_keeps_empty_glossary_compat() {
         assert_eq!(cache_salt("model"), "model|v2|");
         assert_ne!(cache_salt("model-a"), cache_salt("model-b"));
+    }
+
+    fn cache_with(entries: &[(&str, &str)]) -> Cache {
+        let mut cache = Cache {
+            path: std::env::temp_dir().join(format!(
+                "mcmod-cache-test-{}.json",
+                std::process::id()
+            )),
+            entries: HashMap::new(),
+            dirty: false,
+            model_salt: cache_salt("test-model"),
+        };
+        for (source, target) in entries {
+            cache.put(source, target);
+        }
+        cache
+    }
+
+    #[test]
+    fn judge_restores_colors_and_strips_invented_markers() {
+        let (_, tokens) = protect("§7Charging Time (2:00)");
+        assert!(tokens.is_empty());
+        assert_eq!(
+            judge(
+                Some("Время зарядки (2:00)".into()),
+                "§7Charging Time (2:00)",
+                &tokens
+            ),
+            Ok("§7Время зарядки (2:00)".to_string())
+        );
+
+        let source = "Every how many ticks the effect tries to drop an egg or feather. 20 ticks = 1 second.";
+        let (_, tokens) = protect(source);
+        assert_eq!(
+            judge(
+                Some("Каждые [[0]] тактов эффект пытается сбросить яйцо или перо. 20 тактов = 1 секунда.".into()),
+                source,
+                &tokens
+            ),
+            Ok("Каждые тактов эффект пытается сбросить яйцо или перо. 20 тактов = 1 секунда.".to_string())
+        );
+    }
+
+    #[test]
+    fn judge_accepts_percent_chance_and_rejects_truncation() {
+        let source = "25% chance of an extra portion from Cooking Pan and Cooking Pot";
+        let (_, tokens) = protect(source);
+        assert!(tokens.is_empty());
+        assert_eq!(
+            judge(
+                Some("25% шанс дополнительной порции из сковороды и кастрюли".into()),
+                source,
+                &tokens
+            ),
+            Ok("25% шанс дополнительной порции из сковороды и кастрюли".to_string())
+        );
+
+        let source = "Increase esoteric edge damage by 5 percent.";
+        let (_, tokens) = protect(source);
+        assert_eq!(
+            judge(Some("Увеличьте урон от ".into()), source, &tokens),
+            Err(Miss::Truncated)
+        );
+    }
+
+    #[test]
+    fn cache_and_resolve_reject_old_corruption_and_restore_colors() {
+        let bad_source = "Sheep have a 50% chance to instantly regrow their wool.";
+        let bad_target = "Овцы имеют 50% c% шанс мгновенно отрастить свою шерсть.";
+        let cache = cache_with(&[
+            (bad_source, bad_target),
+            ("Increase esoteric edge damage by 5 percent.", "Увеличьте урон от "),
+            ("§7Charging Time (2:00)", "Время зарядки (2:00)"),
+        ]);
+        assert!(cache.get_valid(bad_source).is_none());
+        assert!(cache
+            .get_valid("Increase esoteric edge damage by 5 percent.")
+            .is_none());
+
+        let resolved = resolve_translation(
+            None,
+            &cache,
+            "§7Charging Time (2:00)",
+            None,
+            None,
+            None,
+            LibraryMode::Auto,
+        )
+        .map(|(_, value)| value);
+        assert_eq!(resolved.as_deref(), Some("§7Время зарядки (2:00)"));
     }
 }

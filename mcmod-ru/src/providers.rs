@@ -15,7 +15,7 @@ const SYSTEM_PROMPT: &str = r#"Ты — профессиональный пер�
 2. Названия предметов, блоков и механик — с заглавной буквы, без точки в конце.
 3. Описания и подсказки — обычными предложениями, допустима точка в конце.
 4. НЕ переводи: ники, названия модов и брендов (Mekanism, Create, AE2, Applied Energistics), имена собственные, единицы измерения (FE, RF, mB, kJ), технические сокращения и идентификаторы.
-5. Токены вида [[0]], [[1]], [[2]] — это подстановки (%s, %d) и цветовые коды (§a). Сохраняй их без изменений, ровно в тех же местах.
+5. Токены вида [[0]], [[1]], [[2]] — это подстановки (%s, %d) и служебные последовательности. Сохраняй их без изменений, ровно в тех же местах.
 6. Сохраняй переводы строк (\n) и ведущие/хвостовые пробелы.
 7. Не добавляй пояснений, комментариев и markdown.
 8. Если строка уже на русском или состоит из одного названия бренда — верни её без изменений.
@@ -383,6 +383,15 @@ pub fn validate_translation(source: &str, translated: &str) -> bool {
     !source.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// Полная проверка перевода для кэша и библиотеки: токены, артефакты старой
+/// обработки `%`, отсутствие обрывов и признаки перевода (кириллица).
+pub fn translation_valid(source: &str, translated: &str) -> bool {
+    crate::text::tokens_balanced(source, translated)
+        && !crate::text::has_token_artifacts(translated)
+        && validate_translation(source, translated)
+        && !crate::text::looks_truncated(source, translated)
+}
+
 /// Разбирает ответ модели в массив переводов по позициям.
 /// `sources` — исходные строки (на случай, если модель вернула объект «строка: перевод»).
 /// Только разобранный JSON: свободный текст — это не перевод, а отказ или рассуждение.
@@ -396,7 +405,7 @@ pub fn parse_translations(raw: &str, sources: &[String]) -> Vec<Option<String>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{llama_base, parse_translations, validate_translation};
+    use super::{llama_base, parse_translations, translation_valid, validate_translation};
 
     #[test]
     fn llama_base_accepts_root_and_v1() {
@@ -451,6 +460,26 @@ mod tests {
             "I'm sorry, but I cannot help with that request."
         ));
         assert!(!validate_translation("Ruby", "Ruby"));
+    }
+
+    #[test]
+    fn translation_valid_rejects_truncation_and_artifacts() {
+        assert!(translation_valid(
+            "§7Charging Time (2:00)",
+            "§7Время зарядки (2:00)"
+        ));
+        assert!(translation_valid(
+            "25% chance of an extra portion",
+            "25% шанс дополнительной порции"
+        ));
+        assert!(!translation_valid(
+            "Increase esoteric edge damage by 5 percent.",
+            "Увеличьте урон от "
+        ));
+        assert!(!translation_valid(
+            "Sheep have a 50% chance to instantly regrow their wool.",
+            "Овцы имеют 50% c% шанс мгновенно отрастить свою шерсть."
+        ));
     }
 
     #[test]

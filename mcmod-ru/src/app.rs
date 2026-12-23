@@ -400,7 +400,7 @@ impl App {
                 self.push_log_entry(
                     LogLevel::Ok,
                     format!(
-                        "Готово: переведено {}, из библиотеки {}, из кэша {}, ручные правки записаны {} · пропущено {} из {} · осталось английским: {}, нет в ответе: {}, битые маркеры: {}, пусто: {}",
+                        "Готово: переведено {}, из библиотеки {}, из кэша {}, ручные правки записаны {} · пропущено {} из {} · осталось английским: {}, нет в ответе: {}, битые маркеры: {}, обрыв перевода: {}, пусто: {}",
                         outcome.translated,
                         outcome.library_hits,
                         outcome.cached,
@@ -410,10 +410,15 @@ impl App {
                         outcome.untranslated,
                         outcome.missing,
                         outcome.broken,
+                        outcome.truncated,
                         outcome.empty
                     ),
                 );
-                let lost = outcome.untranslated + outcome.missing + outcome.broken + outcome.empty;
+                let lost = outcome.untranslated
+                    + outcome.missing
+                    + outcome.broken
+                    + outcome.truncated
+                    + outcome.empty;
                 let text = if elapsed > 0.0 {
                     format!(
                         "Готово: переведено {} из {} · {} · без перевода {}",

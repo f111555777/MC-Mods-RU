@@ -21,9 +21,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params, Row};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::providers::translation_valid;
 use crate::settings::{LibraryMode, Settings};
-use crate::text::tokens_balanced;
-use crate::providers::validate_translation;
 
 pub const SCHEMA_VERSION: i32 = 1;
 const SOURCE_LANG: &str = "en";
@@ -722,7 +721,7 @@ fn valid_input(source: &str, target: &str, origin: Origin) -> bool {
     if target == source {
         return false;
     }
-    tokens_balanced(source, target) && validate_translation(source, target)
+    translation_valid(source, target)
 }
 
 fn entry_is_usable(source: &str, entry: &Entry, mode: LibraryMode) -> bool {
@@ -732,8 +731,7 @@ fn entry_is_usable(source: &str, entry: &Entry, mode: LibraryMode) -> bool {
     if entry.origin == Origin::Retain {
         return !entry.target_text.trim().is_empty();
     }
-    tokens_balanced(source, &entry.target_text)
-        && validate_translation(source, &entry.target_text)
+    translation_valid(source, &entry.target_text)
 }
 
 fn candidate_score(candidate: &Candidate) -> (u8, u8, i32, i64) {
@@ -1091,6 +1089,32 @@ mod tests {
             .put_global_batch(&[model_entry("Hello %s", "Привет")])
             .unwrap();
         assert_eq!((written, skipped, rejected), (0, 0, 1));
+
+        // Обрыв и мусор от старой обработки `%` не пишутся в библиотеку.
+        let (written, skipped, rejected) = lib
+            .put_global_batch(&[model_entry(
+                "Increase esoteric edge damage by 5 percent.",
+                "Увеличьте урон от ",
+            )])
+            .unwrap();
+        assert_eq!((written, skipped, rejected), (0, 0, 1));
+
+        let (written, skipped, rejected) = lib
+            .put_global_batch(&[model_entry(
+                "Sheep have a 50% chance to instantly regrow their wool.",
+                "Овцы имеют 50% c% шанс мгновенно отрастить свою шерсть.",
+            )])
+            .unwrap();
+        assert_eq!((written, skipped, rejected), (0, 0, 1));
+
+        // Цветовые коды не обязательны для записи: они переносятся из исходника.
+        let (written, skipped, rejected) = lib
+            .put_global_batch(&[model_entry(
+                "§7Charging Time (2:00)",
+                "Время зарядки (2:00)",
+            )])
+            .unwrap();
+        assert_eq!((written, skipped, rejected), (1, 0, 0));
 
         let (written, _, _) = lib
             .put_global_batch(&[GlobalInput {

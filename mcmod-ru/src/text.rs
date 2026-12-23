@@ -122,7 +122,7 @@ pub fn needs_translation(text: &str, skip_non_latin: bool) -> bool {
         // Смешанные и нелатинские скрипты не пропускаем без явной латинской буквы.
         return !stripped.is_empty() && !skip_non_latin;
     }
-    if skip_non_latin && has_cyrillic(&stripped) {
+    if skip_non_latin && has_cyrillic(&stripped) && !has_latin_letters(&stripped) {
         return false;
     }
     true

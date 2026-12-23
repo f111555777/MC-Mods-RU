@@ -373,6 +373,13 @@ pub fn validate_translation(source: &str, translated: &str) -> bool {
     if out.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)) {
         return true;
     }
+    // Бренды/аббревиатуры (AE2, RF, PvP и т.п.) могут сохраняться как есть.
+    let source_is_brand = source.chars().any(|c| c.is_ascii_digit())
+        || (source.chars().all(|c| c.is_ascii_uppercase() || !c.is_alphabetic())
+            && source.chars().any(|c| c.is_ascii_alphabetic()));
+    if source_is_brand && source == translated {
+        return true;
+    }
     !source.chars().any(|c| c.is_ascii_alphabetic())
 }
 

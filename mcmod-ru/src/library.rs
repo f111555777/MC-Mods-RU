@@ -341,7 +341,7 @@ impl Library {
                      prompt_version = excluded.prompt_version, \
                      glossary_hash = excluded.glossary_hash, \
                      updated_at = excluded.updated_at \
-                 WHERE excluded.trust_rank >= global_entries.trust_rank",
+                 WHERE excluded.trust_rank > global_entries.trust_rank",
                 params![
                     hash,
                     SOURCE_LANG,
@@ -402,7 +402,7 @@ impl Library {
                      prompt_version = excluded.prompt_version, \
                      glossary_hash = excluded.glossary_hash, \
                      updated_at = excluded.updated_at \
-                 WHERE excluded.trust_rank >= mod_entries.trust_rank",
+                 WHERE excluded.trust_rank > mod_entries.trust_rank",
                 params![
                     hash,
                     SOURCE_LANG,

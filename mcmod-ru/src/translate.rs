@@ -385,7 +385,7 @@ fn run_job_inner(
 
     if settings.library_migrate_legacy {
         if let Some(library) = library.as_mut() {
-            let cache_path = crate::settings::data_dir().join("cache").join("translations.json");
+            let cache_path = crate::settings::data_dir().join("translations.json");
             let mut sources: Vec<String> = namespaces
                 .values()
                 .flat_map(|data| data.entries.keys().cloned())
@@ -418,6 +418,16 @@ fn run_job_inner(
                     LogLevel::Warn,
                     format!("Миграция старого кэша пропущена: {err:#}"),
                 ),
+            }
+            // Миграция одноразовая: после попытки (успешной или нет) флаг снимаем,
+            // иначе при исправленном пути она будет выполняться каждый прогон.
+            settings.library_migrate_legacy = false;
+            if let Err(err) = settings.save() {
+                log_at(
+                    tx,
+                    LogLevel::Warn,
+                    format!("Не удалось сохранить настройки после миграции кэша: {err:#}"),
+                );
             }
         }
     }

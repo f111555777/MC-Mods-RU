@@ -61,16 +61,16 @@ cargo build --release
 
 ## Документация
 
-- [README.md](../README.md) — обзор, быстрый старт, CLI, ограничения.
-- [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) — устройство модулей и потоков данных.
-- [docs/CHANGELOG.md](../docs/CHANGELOG.md) — история изменений.
-- [docs/audit/README.md](../docs/audit/README.md) — что исправлено и что осталось по аудиту.
-- [docs/BOOKS_SPEC.md](../docs/BOOKS_SPEC.md) — спека книг Patchouli.
+- [README.md](README.md) — обзор, быстрый старт, CLI, ограничения.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — устройство модулей и потоков данных.
+- [docs/CHANGELOG.md](docs/CHANGELOG.md) — история изменений.
+- [docs/audit/README.md](docs/audit/README.md) — что исправлено и что осталось по аудиту.
+- [docs/BOOKS_SPEC.md](docs/BOOKS_SPEC.md) — спека книг Patchouli.
 
 ## Хорошие первые задачи
 
-- P2/P3-пункты из [docs/audit/README.md](../docs/audit/README.md): интеграционные тесты
+- P2/P3-пункты из [docs/audit/README.md](docs/audit/README.md): интеграционные тесты
   (K1, миграция кэша, `update_resource_pack`), ограничение размера JSON-кэша, чекпоинт WAL,
   отмена во время HTTP/sleep, `catch_unwind` вокруг сканирования.
-- Книги Patchouli по [docs/BOOKS_SPEC.md](../docs/BOOKS_SPEC.md) — после проверки спроса.
-- Непереведённые строки из [README.md](../README.md#️-ограничения) (бренды и проценты).
+- Книги Patchouli по [docs/BOOKS_SPEC.md](docs/BOOKS_SPEC.md) — после проверки спроса.
+- Непереведённые строки из [README.md](README.md) (раздел «Ограничения», бренды и проценты).

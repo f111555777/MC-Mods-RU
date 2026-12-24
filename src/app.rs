@@ -1,7 +1,7 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText};
@@ -9,12 +9,12 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::game;
 use crate::model::{
-    format_duration, lang_summary, suggested_pack_name, LogLevel, LogLine, ModEntry, Phase,
-    Progress, ScanReport,
+    LogLevel, LogLine, ModEntry, Phase, Progress, ScanReport, format_duration, lang_summary,
+    suggested_pack_name,
 };
 use crate::scan::ScanOptions;
 use crate::settings::{LibraryMode, ProviderKind, Settings};
-use crate::translate::{run_job, Event, Outcome};
+use crate::translate::{Event, Outcome, run_job};
 
 const PACK_FORMATS: &[(u32, &str)] = game::PACK_FORMATS;
 /// Сколько последних батчей хранить для спарклайна скорости.
@@ -501,7 +501,9 @@ impl App {
         let cache_hits: usize = self.mods.iter().map(|m| m.cache_strings).sum();
         self.push_log(format!(
             "Библиотека/кэш уже покрывают {} строк (библиотека: {}, кэш: {})",
-            library_hits + cache_hits, library_hits, cache_hits
+            library_hits + cache_hits,
+            library_hits,
+            cache_hits
         ));
         self.conflict_warnings = crate::model::source_conflicts(&self.mods)
             .into_iter()
@@ -1080,7 +1082,7 @@ impl App {
                                     format!("Не удалось прочитать статистику библиотеки: {err:#}"),
                                 ),
                             },
-                            Ok(None) => self.push_log("Библиотека не найдена — она создатся при первом переводе".to_string()),
+                            Ok(None) => self.push_log("Библиотека не найдена — она создастся при первом переводе".to_string()),
                             Err(err) => self.push_log_level(
                                 LogLevel::Error,
                                 format!("Не удалось открыть библиотеку: {err:#}"),
@@ -1591,11 +1593,7 @@ impl App {
                 .collect();
             rows.sort_by(|(_, a), (_, b)| {
                 let ord = compare_mods(a, b, sort_key);
-                if sort_asc {
-                    ord
-                } else {
-                    ord.reverse()
-                }
+                if sort_asc { ord } else { ord.reverse() }
             });
 
             if rows.is_empty() {
@@ -1770,11 +1768,7 @@ fn sortable_header(
     asc: &mut bool,
 ) {
     let arrow = if *current == key {
-        if *asc {
-            " ↑"
-        } else {
-            " ↓"
-        }
+        if *asc { " ↑" } else { " ↓" }
     } else {
         ""
     };

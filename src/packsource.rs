@@ -19,7 +19,7 @@ pub fn load(path: &Path) -> Result<PackTranslations> {
     let mut out = PackTranslations::new();
 
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index)?;
+        let entry = archive.by_index(index)?;
         let Ok(name) = entry.name() else {
             continue;
         };
@@ -40,7 +40,11 @@ pub fn load(path: &Path) -> Result<PackTranslations> {
         if entry.size() > MAX_LANG_ENTRY {
             continue;
         }
-        if entry.take(MAX_LANG_ENTRY + 1).read_to_end(&mut bytes).is_err() {
+        if entry
+            .take(MAX_LANG_ENTRY + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
             continue;
         }
         if bytes.len() as u64 > MAX_LANG_ENTRY {

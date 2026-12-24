@@ -266,11 +266,12 @@ fn resolve_translation(
     mode: LibraryMode,
 ) -> Option<(HitKind, String)> {
     if let Some(library) = library {
-        if let Some(entry) =
-            library.lookup_valid(source, mod_id, namespace, key, mode)
-        {
+        if let Some(entry) = library.lookup_valid(source, mod_id, namespace, key, mode) {
             // Старые записи могли сохраниться без цветовых кодов — возвращаем их.
-            return Some((HitKind::Library, restore_formatting(source, &entry.target_text)));
+            return Some((
+                HitKind::Library,
+                restore_formatting(source, &entry.target_text),
+            ));
         }
     }
     if let Some(value) = cache.get_valid(source) {
@@ -410,7 +411,9 @@ fn run_job_inner(
                         tx,
                         format!(
                             "Библиотека: {} строк ({} global / {} mod) · {}",
-                            stats.total, stats.global, stats.mod_entries,
+                            stats.total,
+                            stats.global,
+                            stats.mod_entries,
                             stats.path.display()
                         ),
                     );
@@ -440,22 +443,18 @@ fn run_job_inner(
                 .into_iter()
                 .collect();
             sources.sort();
-            match library.migrate_legacy_cache(
-                &cache_path,
-                &sources,
-                &model,
-                PROMPT_VERSION,
-            ) {
+            match library.migrate_legacy_cache(&cache_path, &sources, &model, PROMPT_VERSION) {
                 Ok(report)
-                    if report.imported > 0
-                        || report.rejected > 0
-                        || report.not_found > 0 =>
+                    if report.imported > 0 || report.rejected > 0 || report.not_found > 0 =>
                 {
                     log(
                         tx,
                         format!(
                             "Миграция старого кэша: импортировано {} · уже было {} · не найдено {} · отброшено {}",
-                            report.imported, report.skipped_existing, report.not_found, report.rejected
+                            report.imported,
+                            report.skipped_existing,
+                            report.not_found,
+                            report.rejected
                         ),
                     );
                 }
@@ -526,7 +525,10 @@ fn run_job_inner(
                 }
             }
             if harvested > 0 {
-                log(tx, format!("Засевали библиотеку из ru_ru: {harvested} строк"));
+                log(
+                    tx,
+                    format!("Засевали библиотеку из ru_ru: {harvested} строк"),
+                );
             }
 
             // Pack-значения тоже засеваем, но только когда ключ однозначно
@@ -649,9 +651,13 @@ fn run_job_inner(
     }
 
     for (ns, data) in &namespaces {
-        let mod_id = namespace_mods
-            .get(ns)
-            .and_then(|mods| if mods.len() == 1 { mods.iter().next().cloned() } else { None });
+        let mod_id = namespace_mods.get(ns).and_then(|mods| {
+            if mods.len() == 1 {
+                mods.iter().next().cloned()
+            } else {
+                None
+            }
+        });
         for (key, src) in &data.entries {
             if data.existing.contains_key(key) {
                 existing_count += 1;
@@ -848,10 +854,8 @@ fn run_job_inner(
                         log_at(tx, LogLevel::Warn, format!("Повтор через {delay} с"));
                         progress.phase = Phase::RetryWait;
                         progress.phase_started = Some(std::time::Instant::now());
-                        progress.phase_deadline = Some(
-                            std::time::Instant::now()
-                                + std::time::Duration::from_secs(wait),
-                        );
+                        progress.phase_deadline =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(wait));
                         let _ = tx.send(Event::Progress(progress.clone()));
                         std::thread::sleep(std::time::Duration::from_secs(wait));
                     }
@@ -929,16 +933,14 @@ fn run_job_inner(
                                         let source = &queue[batch[position]];
                                         cache.put(source, source);
                                         if let Some(lib) = library.as_mut() {
-                                            let _ = lib.put_global_batch(&[
-                                                library::GlobalInput {
-                                                    source: source.clone(),
-                                                    target: source.clone(),
-                                                    origin: Origin::Retain,
-                                                    model: Some(model.clone()),
-                                                    prompt_version: Some(PROMPT_VERSION.to_string()),
-                                                    glossary_hash: None,
-                                                },
-                                            ]);
+                                            let _ = lib.put_global_batch(&[library::GlobalInput {
+                                                source: source.clone(),
+                                                target: source.clone(),
+                                                origin: Origin::Retain,
+                                                model: Some(model.clone()),
+                                                prompt_version: Some(PROMPT_VERSION.to_string()),
+                                                glossary_hash: None,
+                                            }]);
                                         }
                                         resolved[position] = Some(source.clone());
                                         recovered += 1;
@@ -1022,11 +1024,7 @@ fn run_job_inner(
                                     glossary_hash: None,
                                 });
                                 if pending_library.len() >= 256 {
-                                    flush_library(
-                                        library.as_mut(),
-                                        &mut pending_library,
-                                        tx,
-                                    );
+                                    flush_library(library.as_mut(), &mut pending_library, tx);
                                 }
                                 translated_now += 1;
                             }
@@ -1185,9 +1183,13 @@ fn run_job_inner(
     // В пак попадает только перевод: английский исходник перекрыл бы ru_ru.json мода.
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (ns, data) in &namespaces {
-        let mod_id = namespace_mods
-            .get(ns)
-            .and_then(|mods| if mods.len() == 1 { mods.iter().next().cloned() } else { None });
+        let mod_id = namespace_mods.get(ns).and_then(|mods| {
+            if mods.len() == 1 {
+                mods.iter().next().cloned()
+            } else {
+                None
+            }
+        });
         let mut slot: BTreeMap<String, String> = BTreeMap::new();
         for (key, src) in &data.entries {
             let generated = if let Some(existing) = data.existing.get(key) {
@@ -1259,7 +1261,10 @@ fn run_job_inner(
         // никогда не трогаем.
         let user_pack = settings.pack_path();
         if let Some(prev) = &settings.last_pack_path {
-            let same_dir = prev.parent().map(|p| p == out_dir.as_path()).unwrap_or(false);
+            let same_dir = prev
+                .parent()
+                .map(|p| p == out_dir.as_path())
+                .unwrap_or(false);
             let is_user_pack = user_pack.as_ref() == Some(prev);
             if prev != &target_path && same_dir && !is_user_pack {
                 let _ = std::fs::remove_file(prev);
@@ -1551,10 +1556,8 @@ mod tests {
 
     fn cache_with(entries: &[(&str, &str)]) -> Cache {
         let mut cache = Cache {
-            path: std::env::temp_dir().join(format!(
-                "mcmod-cache-test-{}.json",
-                std::process::id()
-            )),
+            path: std::env::temp_dir()
+                .join(format!("mcmod-cache-test-{}.json", std::process::id())),
             entries: HashMap::new(),
             dirty: false,
             model_salt: cache_salt("test-model"),
@@ -1578,7 +1581,8 @@ mod tests {
             Ok("§7Время зарядки (2:00)".to_string())
         );
 
-        let source = "Every how many ticks the effect tries to drop an egg or feather. 20 ticks = 1 second.";
+        let source =
+            "Every how many ticks the effect tries to drop an egg or feather. 20 ticks = 1 second.";
         let (_, tokens) = protect(source);
         assert_eq!(
             judge(
@@ -1626,13 +1630,18 @@ mod tests {
         let bad_target = "Овцы имеют 50% c% шанс мгновенно отрастить свою шерсть.";
         let cache = cache_with(&[
             (bad_source, bad_target),
-            ("Increase esoteric edge damage by 5 percent.", "Увеличьте урон от "),
+            (
+                "Increase esoteric edge damage by 5 percent.",
+                "Увеличьте урон от ",
+            ),
             ("§7Charging Time (2:00)", "Время зарядки (2:00)"),
         ]);
         assert!(cache.get_valid(bad_source).is_none());
-        assert!(cache
-            .get_valid("Increase esoteric edge damage by 5 percent.")
-            .is_none());
+        assert!(
+            cache
+                .get_valid("Increase esoteric edge damage by 5 percent.")
+                .is_none()
+        );
 
         let resolved = resolve_translation(
             None,

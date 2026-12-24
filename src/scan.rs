@@ -226,23 +226,18 @@ fn scan_jar(
         let mut ns_cache = 0usize;
         let mut ns_todo = 0usize;
         for (key, text) in &entries {
-            if existing.contains_key(key)
-                || !needs_translation(text, opts.skip_non_latin)
-            {
+            if existing.contains_key(key) || !needs_translation(text, opts.skip_non_latin) {
                 continue;
             }
-            let library_hit = opts
-                .library
-                .as_mut()
-                .and_then(|library| {
-                    library.lookup_valid(
-                        text,
-                        Some(entry.mod_id.as_str()),
-                        Some(ns.as_str()),
-                        Some(key.as_str()),
-                        opts.library_mode,
-                    )
-                });
+            let library_hit = opts.library.as_mut().and_then(|library| {
+                library.lookup_valid(
+                    text,
+                    Some(entry.mod_id.as_str()),
+                    Some(ns.as_str()),
+                    Some(key.as_str()),
+                    opts.library_mode,
+                )
+            });
             if library_hit.is_some() {
                 ns_library += 1;
             } else if opts
@@ -281,7 +276,8 @@ fn read_metadata<R: std::io::Read + std::io::Seek>(
     // Fabric
     if let Ok(mut f) = archive.by_name("fabric.mod.json") {
         let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut std::io::Read::take(&mut f, 1024 * 1024), &mut text);
+        let _ =
+            std::io::Read::read_to_string(&mut std::io::Read::take(&mut f, 1024 * 1024), &mut text);
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
             if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
                 entry.mod_id = id.to_string();
@@ -302,7 +298,10 @@ fn read_metadata<R: std::io::Read + std::io::Seek>(
         }
         if let Ok(mut f) = archive.by_name(meta) {
             let mut text = String::new();
-            let _ = std::io::Read::read_to_string(&mut std::io::Read::take(&mut f, 1024 * 1024), &mut text);
+            let _ = std::io::Read::read_to_string(
+                &mut std::io::Read::take(&mut f, 1024 * 1024),
+                &mut text,
+            );
             if let Ok(v) = toml::from_str::<toml::Value>(&text) {
                 if let Some(mods) = v.get("mods").and_then(|m| m.as_array()) {
                     if let Some(first) = mods.first() {
@@ -333,7 +332,10 @@ fn read_metadata<R: std::io::Read + std::io::Seek>(
     if entry.mod_id.is_empty() || entry.name.is_empty() {
         if let Ok(mut f) = archive.by_name("mcmod.info") {
             let mut text = String::new();
-            let _ = std::io::Read::read_to_string(&mut std::io::Read::take(&mut f, 1024 * 1024), &mut text);
+            let _ = std::io::Read::read_to_string(
+                &mut std::io::Read::take(&mut f, 1024 * 1024),
+                &mut text,
+            );
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                 let first = v.as_array().and_then(|a| a.first()).or_else(|| {
                     v.get("modList")

@@ -62,8 +62,10 @@ fn main() -> anyhow::Result<()> {
                 Some(library) => {
                     let stats = library.stats()?;
                     println!("Библиотека: {}", stats.path.display());
-                    println!("Всего: {} (global: {}, mod: {}, проверенных: {})",
-                        stats.total, stats.global, stats.mod_entries, stats.reviewed);
+                    println!(
+                        "Всего: {} (global: {}, mod: {}, проверенных: {})",
+                        stats.total, stats.global, stats.mod_entries, stats.reviewed
+                    );
                     for (origin, count) in &stats.by_origin {
                         println!("  {origin}: {count}");
                     }
@@ -76,8 +78,9 @@ fn main() -> anyhow::Result<()> {
             let file = flag_value(&args, "--library-export")
                 .ok_or_else(|| anyhow::anyhow!("--library-export <файл.jsonl>"))?;
             let settings = settings::Settings::load();
-            let library = crate::library::Library::open_read(&crate::library::resolve_path(&settings))?
-                .ok_or_else(|| anyhow::anyhow!("библиотека не найдена"))?;
+            let library =
+                crate::library::Library::open_read(&crate::library::resolve_path(&settings))?
+                    .ok_or_else(|| anyhow::anyhow!("библиотека не найдена"))?;
             let count = library.export(&file)?;
             println!("экспортировано {count} записей в {file}");
             return Ok(());

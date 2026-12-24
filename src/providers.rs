@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
 
 use crate::settings::{ProviderKind, Settings};
 use crate::text::strip_tokens;
@@ -118,12 +118,15 @@ impl Translator {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok());
         let mut response = response;
-        let mut body = response.body_mut();
+        let body = response.body_mut();
         let text = body
             .read_to_string()
             .with_context(|| format!("чтение ответа {url}"))?;
         if text.len() > 10 * 1024 * 1024 {
-            anyhow::bail!("ответ слишком большой ({}) — превышает лимит 10 МБ", text.len());
+            anyhow::bail!(
+                "ответ слишком большой ({}) — превышает лимит 10 МБ",
+                text.len()
+            );
         }
 
         if !(200..300).contains(&status) {
@@ -216,10 +219,13 @@ pub fn list_models(settings: &Settings) -> Result<Vec<String>> {
                 .with_context(|| format!("GET {url}"))?;
             let mut response = response;
             let status = response.status().as_u16();
-            let mut body = response.body_mut();
+            let body = response.body_mut();
             let text = body.read_to_string()?;
             if text.len() > 10 * 1024 * 1024 {
-                anyhow::bail!("ответ слишком большой ({}) — превышает лимит 10 МБ", text.len());
+                anyhow::bail!(
+                    "ответ слишком большой ({}) — превышает лимит 10 МБ",
+                    text.len()
+                );
             }
             if !(200..300).contains(&status) {
                 bail!(
@@ -249,10 +255,13 @@ pub fn list_models(settings: &Settings) -> Result<Vec<String>> {
             let response = request.call().with_context(|| format!("GET {url}"))?;
             let mut response = response;
             let status = response.status().as_u16();
-            let mut body = response.body_mut();
+            let body = response.body_mut();
             let text = body.read_to_string()?;
             if text.len() > 10 * 1024 * 1024 {
-                anyhow::bail!("ответ слишком большой ({}) — превышает лимит 10 МБ", text.len());
+                anyhow::bail!(
+                    "ответ слишком большой ({}) — превышает лимит 10 МБ",
+                    text.len()
+                );
             }
             if !(200..300).contains(&status) {
                 // Иначе 401 «неверный ключ» выглядел бы как «соединение есть, моделей нет».
@@ -375,7 +384,9 @@ pub fn validate_translation(source: &str, translated: &str) -> bool {
     }
     // Бренды/аббревиатуры (AE2, RF, PvP и т.п.) могут сохраняться как есть.
     let source_is_brand = source.chars().any(|c| c.is_ascii_digit())
-        || (source.chars().all(|c| c.is_ascii_uppercase() || !c.is_alphabetic())
+        || (source
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || !c.is_alphabetic())
             && source.chars().any(|c| c.is_ascii_alphabetic()));
     if source_is_brand && source == translated {
         return true;

@@ -213,7 +213,8 @@ impl Settings {
         None
     }
 
-    pub fn config_path() -> PathBuf {        crate::settings::config_dir().join("config.json")
+    pub fn config_path() -> PathBuf {
+        crate::settings::config_dir().join("config.json")
     }
 
     pub fn load() -> Self {
@@ -316,7 +317,7 @@ fn default_minecraft_mods_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_config, ProviderKind};
+    use super::{ProviderKind, parse_config};
 
     #[test]
     fn config_with_bom_is_parsed() {

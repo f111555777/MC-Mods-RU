@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params, Row};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -175,8 +175,9 @@ pub struct Library {
 impl Library {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("не удалось создать папку библиотеки {}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| {
+                format!("не удалось создать папку библиотеки {}", parent.display())
+            })?;
         }
         let conn = Connection::open(path)
             .with_context(|| format!("не удалось открыть библиотеку {}", path.display()))?;
@@ -309,7 +310,10 @@ impl Library {
                 continue;
             }
             let score = candidate_score(&candidate);
-            if best.as_ref().map_or(true, |current| score > candidate_score(current)) {
+            if best
+                .as_ref()
+                .map_or(true, |current| score > candidate_score(current))
+            {
                 best = Some(candidate);
             }
         }
@@ -509,8 +513,12 @@ impl Library {
     }
 
     pub fn export<P: AsRef<Path>>(&self, path: P) -> Result<usize> {
-        let file = File::create(path.as_ref())
-            .with_context(|| format!("не удалось создать файл экспорта {}", path.as_ref().display()))?;
+        let file = File::create(path.as_ref()).with_context(|| {
+            format!(
+                "не удалось создать файл экспорта {}",
+                path.as_ref().display()
+            )
+        })?;
         let mut writer = BufWriter::new(file);
         let mut count = 0usize;
 
@@ -605,8 +613,9 @@ impl Library {
             if line.trim().is_empty() {
                 continue;
             }
-            let entry: ExportEntry = serde_json::from_str(&line)
-                .with_context(|| format!("некорректная строка {} в {}", index + 1, path.display()))?;
+            let entry: ExportEntry = serde_json::from_str(&line).with_context(|| {
+                format!("некорректная строка {} в {}", index + 1, path.display())
+            })?;
             let scope = entry.scope.clone();
             let origin = entry.origin.clone();
             match scope.as_str() {
@@ -619,10 +628,16 @@ impl Library {
                     glossary_hash: entry.glossary_hash,
                 }),
                 "mod" => mods.push(ModInput {
-                    mod_id: entry.mod_id.ok_or_else(|| anyhow::anyhow!("в строке импорта нет mod_id"))?,
+                    mod_id: entry
+                        .mod_id
+                        .ok_or_else(|| anyhow::anyhow!("в строке импорта нет mod_id"))?,
                     mod_name: entry.mod_name.unwrap_or_default(),
-                    namespace: entry.namespace.ok_or_else(|| anyhow::anyhow!("в строке импорта нет namespace"))?,
-                    key: entry.item_key.ok_or_else(|| anyhow::anyhow!("в строке импорта нет item_key"))?,
+                    namespace: entry
+                        .namespace
+                        .ok_or_else(|| anyhow::anyhow!("в строке импорта нет namespace"))?,
+                    key: entry
+                        .item_key
+                        .ok_or_else(|| anyhow::anyhow!("в строке импорта нет item_key"))?,
                     source: entry.source_text,
                     target: entry.target_text,
                     origin: Origin::from_str(&origin),
@@ -706,7 +721,9 @@ impl Library {
 }
 
 pub fn default_path() -> PathBuf {
-    crate::settings::config_dir().join("library").join("library.db")
+    crate::settings::config_dir()
+        .join("library")
+        .join("library.db")
 }
 
 pub fn resolve_path(settings: &Settings) -> PathBuf {
@@ -784,10 +801,7 @@ fn entry_is_usable(source: &str, entry: &Entry, mode: LibraryMode) -> bool {
 
 fn candidate_score(candidate: &Candidate) -> (u8, u8, i32, i64) {
     let reviewed = if candidate.entry.reviewed
-        || matches!(
-            candidate.entry.origin,
-            Origin::Manual | Origin::Retain
-        )
+        || matches!(candidate.entry.origin, Origin::Manual | Origin::Retain)
     {
         1
     } else {
@@ -885,13 +899,7 @@ impl Library {
         })
     }
 
-    fn get_mod_exact(
-        &self,
-        mod_id: &str,
-        namespace: &str,
-        key: &str,
-        hash: &str,
-    ) -> Option<Entry> {
+    fn get_mod_exact(&self, mod_id: &str, namespace: &str, key: &str, hash: &str) -> Option<Entry> {
         let sql = format!(
             "SELECT {ENTRY_COLUMNS} FROM mod_entries \
              WHERE mod_id = ?1 AND namespace = ?2 AND item_key = ?3 \
@@ -1033,11 +1041,13 @@ mod tests {
         let lib = &mut temp.lib;
 
         assert_eq!(
-            lib.put_global_batch(&[model_entry("Hello", "Привет")]).unwrap(),
+            lib.put_global_batch(&[model_entry("Hello", "Привет")])
+                .unwrap(),
             (1, 0, 0)
         );
         assert_eq!(
-            lib.put_global_batch(&[manual_entry("Hello", "Вручную")]).unwrap(),
+            lib.put_global_batch(&[manual_entry("Hello", "Вручную")])
+                .unwrap(),
             (1, 0, 0)
         );
 
@@ -1047,8 +1057,9 @@ mod tests {
         assert_eq!(entry.target_text, "Вручную");
         assert!(entry.reviewed);
 
-        let (written, skipped, rejected) =
-            lib.put_global_batch(&[model_entry("Hello", "Другой")]).unwrap();
+        let (written, skipped, rejected) = lib
+            .put_global_batch(&[model_entry("Hello", "Другой")])
+            .unwrap();
         assert_eq!((written, skipped, rejected), (0, 1, 0));
         assert_eq!(
             lib.lookup_valid("Hello", None, None, None, LibraryMode::Auto)
@@ -1062,7 +1073,8 @@ mod tests {
     fn mod_specific_beats_global_and_falls_back_by_source() {
         let mut temp = TempDb::new("mod-specific");
         let lib = &mut temp.lib;
-        lib.put_global_batch(&[model_entry("Hello", "Глобально")]).unwrap();
+        lib.put_global_batch(&[model_entry("Hello", "Глобально")])
+            .unwrap();
         lib.put_mod_batch(&[ModInput {
             mod_id: "mod.a".into(),
             mod_name: "Mod A".into(),
@@ -1078,13 +1090,25 @@ mod tests {
         .unwrap();
 
         let exact = lib
-            .lookup_valid("Hello", Some("mod.a"), Some("ns"), Some("item.key"), LibraryMode::Auto)
+            .lookup_valid(
+                "Hello",
+                Some("mod.a"),
+                Some("ns"),
+                Some("item.key"),
+                LibraryMode::Auto,
+            )
             .unwrap();
         assert_eq!(exact.target_text, "У мода");
         assert_eq!(exact.scope, Scope::Mod);
 
         let fallback = lib
-            .lookup_valid("Hello", Some("mod.a"), Some("other"), Some("other"), LibraryMode::Auto)
+            .lookup_valid(
+                "Hello",
+                Some("mod.a"),
+                Some("other"),
+                Some("other"),
+                LibraryMode::Auto,
+            )
             .unwrap();
         assert_eq!(fallback.target_text, "У мода");
 
@@ -1098,10 +1122,12 @@ mod tests {
     fn reviewed_mode_filters_machine_but_allows_mod_and_pack() {
         let mut temp = TempDb::new("reviewed-mode");
         let lib = &mut temp.lib;
-        lib.put_global_batch(&[model_entry("Hello", "Модель")]).unwrap();
-        assert!(lib
-            .lookup_valid("Hello", None, None, None, LibraryMode::Reviewed)
-            .is_none());
+        lib.put_global_batch(&[model_entry("Hello", "Модель")])
+            .unwrap();
+        assert!(
+            lib.lookup_valid("Hello", None, None, None, LibraryMode::Reviewed)
+                .is_none()
+        );
 
         lib.put_mod_batch(&[ModInput {
             mod_id: "mod.a".into(),
@@ -1117,7 +1143,13 @@ mod tests {
         }])
         .unwrap();
         let entry = lib
-            .lookup_valid("Hello", Some("mod.a"), Some("ns"), Some("item.key"), LibraryMode::Reviewed)
+            .lookup_valid(
+                "Hello",
+                Some("mod.a"),
+                Some("ns"),
+                Some("item.key"),
+                LibraryMode::Reviewed,
+            )
             .unwrap();
         assert_eq!(entry.target_text, "Из мода");
     }
@@ -1127,8 +1159,9 @@ mod tests {
         let mut temp = TempDb::new("validation");
         let lib = &mut temp.lib;
 
-        let (written, skipped, rejected) =
-            lib.put_global_batch(&[model_entry("Hello", "Hello")]).unwrap();
+        let (written, skipped, rejected) = lib
+            .put_global_batch(&[model_entry("Hello", "Hello")])
+            .unwrap();
         assert_eq!((written, skipped, rejected), (0, 0, 1));
 
         let (written, skipped, rejected) = lib
@@ -1169,16 +1202,18 @@ mod tests {
             }])
             .unwrap();
         assert_eq!(written, 1);
-        assert!(lib
-            .lookup_valid("AE2", None, None, None, LibraryMode::Reviewed)
-            .is_some());
+        assert!(
+            lib.lookup_valid("AE2", None, None, None, LibraryMode::Reviewed)
+                .is_some()
+        );
     }
 
     #[test]
     fn export_import_round_trip() {
         let mut temp = TempDb::new("export-import");
         let lib = &mut temp.lib;
-        lib.put_global_batch(&[model_entry("Hello", "Привет")]).unwrap();
+        lib.put_global_batch(&[model_entry("Hello", "Привет")])
+            .unwrap();
         lib.put_mod_batch(&[ModInput {
             mod_id: "mod.a".into(),
             mod_name: "Mod A".into(),
@@ -1203,7 +1238,13 @@ mod tests {
         assert_eq!(report.rejected, 0);
         assert_eq!(
             imported
-                .lookup_valid("Hello", Some("mod.a"), Some("ns"), Some("item.key"), LibraryMode::Auto)
+                .lookup_valid(
+                    "Hello",
+                    Some("mod.a"),
+                    Some("ns"),
+                    Some("item.key"),
+                    LibraryMode::Auto
+                )
                 .unwrap()
                 .target_text,
             "У мода"
@@ -1221,7 +1262,8 @@ mod tests {
     fn import_handles_utf8_bom() {
         let mut temp = TempDb::new("import-bom");
         let lib = &mut temp.lib;
-        lib.put_global_batch(&[model_entry("Hello", "Привет")]).unwrap();
+        lib.put_global_batch(&[model_entry("Hello", "Привет")])
+            .unwrap();
 
         let export_path = temp.dir.join("export.jsonl");
         lib.export(&export_path).unwrap();
@@ -1348,17 +1390,29 @@ mod tests {
         lib.put_mod_batch(&[mod_input("Hello", "Первый", "m1", "v1")])
             .unwrap();
         assert_eq!(
-            lib.lookup_valid("Hello", Some("mod.a"), Some("ns"), Some("item.key"), LibraryMode::Auto)
-                .unwrap()
-                .target_text,
+            lib.lookup_valid(
+                "Hello",
+                Some("mod.a"),
+                Some("ns"),
+                Some("item.key"),
+                LibraryMode::Auto
+            )
+            .unwrap()
+            .target_text,
             "Первый"
         );
         lib.put_mod_batch(&[mod_input("Hello", "Второй", "m2", "v2")])
             .unwrap();
         assert_eq!(
-            lib.lookup_valid("Hello", Some("mod.a"), Some("ns"), Some("item.key"), LibraryMode::Auto)
-                .unwrap()
-                .target_text,
+            lib.lookup_valid(
+                "Hello",
+                Some("mod.a"),
+                Some("ns"),
+                Some("item.key"),
+                LibraryMode::Auto
+            )
+            .unwrap()
+            .target_text,
             "Второй"
         );
     }
@@ -1367,7 +1421,8 @@ mod tests {
     fn stats_count_scopes_and_origins() {
         let mut temp = TempDb::new("stats");
         let lib = &mut temp.lib;
-        lib.put_global_batch(&[model_entry("Hello", "Привет")]).unwrap();
+        lib.put_global_batch(&[model_entry("Hello", "Привет")])
+            .unwrap();
         lib.put_mod_batch(&[ModInput {
             mod_id: "mod.a".into(),
             mod_name: "Mod A".into(),

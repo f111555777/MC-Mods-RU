@@ -56,9 +56,7 @@ pub fn parse_legacy_lang(text: &str) -> Vec<(String, String)> {
         if key.is_empty() {
             continue;
         }
-        let value = value
-            .replace("\\n", "\n")
-            .replace("\\r", "\r");
+        let value = value.replace("\\n", "\n").replace("\\r", "\r");
         out.push((key.to_string(), value));
     }
     out

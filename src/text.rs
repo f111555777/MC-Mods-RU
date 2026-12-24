@@ -536,7 +536,10 @@ mod tests {
         assert_eq!(payload, "Charging Time (2:00)");
         assert!(tokens.is_empty());
         let translated = restore("Время зарядки (2:00)", &tokens).unwrap();
-        assert_eq!(restore_formatting(source, &translated), "§7Время зарядки (2:00)");
+        assert_eq!(
+            restore_formatting(source, &translated),
+            "§7Время зарядки (2:00)"
+        );
 
         let source = "§cSettings in here cannot be edited while your game is open to LAN.§r";
         assert_eq!(
@@ -544,10 +547,7 @@ mod tests {
             "§cНастройки нельзя менять в LAN.§r"
         );
         // Если модель сама сохранила код, второй раз он не добавляется.
-        assert_eq!(
-            restore_formatting("§cТекст§r", "§cТекст§r"),
-            "§cТекст§r"
-        );
+        assert_eq!(restore_formatting("§cТекст§r", "§cТекст§r"), "§cТекст§r");
     }
 
     #[test]
@@ -566,8 +566,14 @@ mod tests {
             restore("Каждые [[0]] тактов [[1]] назад", &[]).as_deref(),
             Some("Каждые тактов назад")
         );
-        assert_eq!(restore("[[0]] Каждые тактов", &[]).as_deref(), Some("Каждые тактов"));
-        assert_eq!(restore("Каждые[[0]]тактов", &[]).as_deref(), Some("Каждые тактов"));
+        assert_eq!(
+            restore("[[0]] Каждые тактов", &[]).as_deref(),
+            Some("Каждые тактов")
+        );
+        assert_eq!(
+            restore("Каждые[[0]]тактов", &[]).as_deref(),
+            Some("Каждые тактов")
+        );
         let book = "§8[[Следующая запись]]§0\nТекст";
         assert_eq!(restore(book, &[]).as_deref(), Some(book));
     }
@@ -576,7 +582,10 @@ mod tests {
     fn extra_marker_with_real_tokens_is_still_rejected() {
         let tokens = vec!["%s".to_string()];
         assert_eq!(restore("Привет [[0]] и [[9]]", &tokens), None);
-        assert_eq!(restore("Привет [[0]]", &tokens).as_deref(), Some("Привет %s"));
+        assert_eq!(
+            restore("Привет [[0]]", &tokens).as_deref(),
+            Some("Привет %s")
+        );
     }
 
     #[test]
@@ -644,7 +653,10 @@ mod tests {
             "Увеличьте урон от"
         ));
         assert!(looks_truncated("Spider Calcite Carving", "Блоки из"));
-        assert!(looks_truncated("Ice Drag Multi Part 3", "Многочастотный лед"));
+        assert!(looks_truncated(
+            "Ice Drag Multi Part 3",
+            "Многочастотный лед"
+        ));
         assert!(looks_truncated(
             "so you only need to blacklist biomes with the Swamp category",
             "поэтому вам нужно только запретить биомы с категорией «Болото»,"
@@ -661,17 +673,17 @@ mod tests {
             "Sheep have a 50% chance to instantly regrow their wool.",
             "Овцы имеют 50% шанс мгновенно отрастить свою шерсть."
         ));
-        assert!(!looks_truncated("It won 2 world wars", "Победил в двух мировых войнах"));
+        assert!(!looks_truncated(
+            "It won 2 world wars",
+            "Победил в двух мировых войнах"
+        ));
         assert!(!looks_truncated("Start with", "Начать с"));
         assert!(!looks_truncated("Applies to", "Применяется к"));
         assert!(!looks_truncated("From", "От"));
         assert!(!looks_truncated("To", "Для"));
         assert!(!looks_truncated("A", "А"));
         assert!(!looks_truncated("In and Out", "В и из"));
-        assert!(!looks_truncated(
-            "in order to access the",
-            "для доступа к"
-        ));
+        assert!(!looks_truncated("in order to access the", "для доступа к"));
         assert!(!looks_truncated(
             "Remove All Advancements Except",
             "Удалить все достижения, кроме"
@@ -680,8 +692,14 @@ mod tests {
         assert!(!looks_truncated("- Structures -", "— Структуры —"));
         assert!(!looks_truncated("Component:", "Компонент:"));
         assert!(!looks_truncated("%s blocks/s", "%s блоков/с"));
-        assert!(!looks_truncated("§5Cooldown: §6%1$s§5s", "§5Время перезарядки: §6%1$s§5с"));
-        assert!(!looks_truncated("Modded Elements (Post)...", "Модифицированные элементы (После)..."));
+        assert!(!looks_truncated(
+            "§5Cooldown: §6%1$s§5s",
+            "§5Время перезарядки: §6%1$s§5с"
+        ));
+        assert!(!looks_truncated(
+            "Modded Elements (Post)...",
+            "Модифицированные элементы (После)..."
+        ));
         assert!(!looks_truncated("Welcome to ", "Добро пожаловать в "));
     }
 

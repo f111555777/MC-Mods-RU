@@ -16,6 +16,8 @@ pub struct NamespaceLangs {
 
 #[derive(Clone, Debug)]
 pub struct ModEntry {
+    /// Полный путь к jar (нужен, чтобы переоткрыть архив при переводе книг).
+    pub source_path: PathBuf,
     pub file_name: String,
     pub name: String,
     pub mod_id: String,
@@ -30,13 +32,10 @@ pub struct ModEntry {
     /// Строк, взятых из модели-кэша текущего прогона.
     pub cache_strings: usize,
     /// Страниц книг Patchouli, найденных при сканировании.
-    #[allow(dead_code)]
     pub book_pages: usize,
     /// Переводимых строк в этих страницах.
-    #[allow(dead_code)]
     pub book_strings: usize,
     /// Страниц книг, которые нужно перевести (нет ru_ru и книга включена).
-    #[allow(dead_code)]
     pub book_todo: usize,
     pub selected: bool,
     pub error: Option<String>,
@@ -60,6 +59,7 @@ impl ModEntry {
             .unwrap_or(&file_name)
             .to_string();
         Self {
+            source_path: path,
             file_name,
             name,
             mod_id: String::new(),
@@ -79,6 +79,11 @@ impl ModEntry {
 
     pub fn has_langs(&self) -> bool {
         !self.namespaces.is_empty()
+    }
+
+    /// В моде есть что переводить: языковые файлы или страницы книг Patchouli.
+    pub fn has_content(&self) -> bool {
+        self.has_langs() || self.book_pages > 0
     }
 }
 
@@ -126,6 +131,7 @@ pub enum Phase {
     Verify,
     Recover,
     Save,
+    Books,
     Build,
 }
 
@@ -289,6 +295,25 @@ pub fn lang_summary(mods: &[ModEntry], selected_only: bool) -> (usize, usize, us
         todo += m.todo;
     }
     (jars, strings, todo)
+}
+
+/// Сводка по книгам Patchouli для выбранных модов: (страниц, строк, страниц к переводу).
+pub fn books_summary(mods: &[ModEntry], selected_only: bool) -> (usize, usize, usize) {
+    let mut pages = 0;
+    let mut strings = 0;
+    let mut todo = 0;
+    for m in mods {
+        if selected_only && !m.selected {
+            continue;
+        }
+        if m.error.is_some() {
+            continue;
+        }
+        pages += m.book_pages;
+        strings += m.book_strings;
+        todo += m.book_todo;
+    }
+    (pages, strings, todo)
 }
 
 /// Имя пака по выбранным модам: «Название (RU)», для нескольких — «Первый + N (RU)»,

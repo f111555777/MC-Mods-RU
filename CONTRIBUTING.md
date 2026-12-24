@@ -30,7 +30,7 @@ cargo test --locked
 cargo build --release
 ```
 
-- Юнит-тесты живут рядом с кодом в `#[cfg(test)] mod tests`; сейчас их **71**.
+- Юнит-тесты живут рядом с кодом в `#[cfg(test)] mod tests`; сейчас их **82**.
 - Форматирование обязательно (`cargo fmt`); CI проверяет `fmt` и `test` на Windows.
 - Предупреждения `clippy` полезно разбирать, но их наличие не блокирует PR.
 - Если меняете логику токенов, валидации или библиотеки — добавьте тест на новое
@@ -48,7 +48,7 @@ cargo build --release
 | Сборка и дописывание ресурспака | `src/pack.rs` |
 | Версия игры, `pack_format`, `options.txt` | `src/game.rs` |
 | Настройки, провайдеры, `MCMOD_RU_HOME` | `src/settings.rs` |
-| Книги Patchouli (следующий этап) | `docs/BOOKS_SPEC.md` |
+| Книги Patchouli (`en_us` → `ru_ru`) | `src/books.rs`, `docs/BOOKS_SPEC.md` |
 
 ## Стиль коммитов и документации
 
@@ -65,12 +65,12 @@ cargo build --release
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — устройство модулей и потоков данных.
 - [docs/CHANGELOG.md](docs/CHANGELOG.md) — история изменений.
 - [docs/audit/README.md](docs/audit/README.md) — что исправлено и что осталось по аудиту.
-- [docs/BOOKS_SPEC.md](docs/BOOKS_SPEC.md) — спека книг Patchouli.
+- [docs/BOOKS_SPEC.md](docs/BOOKS_SPEC.md) — спека и статус реализации книг Patchouli.
 
 ## Хорошие первые задачи
 
 - P2/P3-пункты из [docs/audit/README.md](docs/audit/README.md): интеграционные тесты
   (K1, миграция кэша, `update_resource_pack`), ограничение размера JSON-кэша, чекпоинт WAL,
   отмена во время HTTP/sleep, `catch_unwind` вокруг сканирования.
-- Книги Patchouli по [docs/BOOKS_SPEC.md](docs/BOOKS_SPEC.md) — после проверки спроса.
+- Проверка перевода книг Patchouli на Apotheosis и в игре (см. [docs/BOOKS_SPEC.md](docs/BOOKS_SPEC.md)).
 - Непереведённые строки из [README.md](README.md) (раздел «Ограничения», бренды и проценты).

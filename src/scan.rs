@@ -11,6 +11,8 @@ use crate::text::needs_translation;
 pub struct ScanOptions {
     pub reuse_existing: bool,
     pub skip_non_latin: bool,
+    /// Искать и переводить книги Patchouli.
+    pub books: bool,
     /// Готовый ресурспак, из которого берутся уже переведённые строки.
     pub pack_path: Option<std::path::PathBuf>,
     /// Кэш переводов: строки, которые уже переведены, не попадают в «к переводу».
@@ -100,10 +102,6 @@ fn scan_jar(
         .map(|n| n.to_string())
         .collect();
 
-    if names.is_empty() {
-        return Ok(None);
-    }
-
     // namespace -> (формат en-файла, путь к ru-файлу)
     let mut en_files: BTreeMap<String, (LangFormat, String)> = BTreeMap::new();
     let mut ru_files: BTreeMap<String, String> = BTreeMap::new();
@@ -134,12 +132,21 @@ fn scan_jar(
         }
     }
 
-    if en_files.is_empty() {
+    let book_counts = if opts.books {
+        crate::books::scan(&mut archive)
+    } else {
+        crate::books::BookCounts::default()
+    };
+
+    if en_files.is_empty() && book_counts.pages == 0 {
         return Ok(None);
     }
 
     let mut entry = ModEntry::new(path.to_path_buf());
     read_metadata(&mut archive, &mut entry);
+    entry.book_pages = book_counts.pages;
+    entry.book_strings = book_counts.strings;
+    entry.book_todo = book_counts.todo;
 
     for (ns, (format, en_name)) in en_files {
         let Ok(f) = archive.by_name(&en_name) else {
@@ -264,7 +271,11 @@ fn scan_jar(
     }
 
     if entry.namespaces.is_empty() {
-        return Ok(None);
+        if entry.book_pages == 0 {
+            return Ok(None);
+        }
+        // Битый lang-файл не должен мешать переводу книг этого мода.
+        entry.error = None;
     }
     Ok(Some(entry))
 }
@@ -394,5 +405,53 @@ mod tests {
             .and_then(|t| t.get("modId"))
             .and_then(|x| x.as_str());
         assert_eq!(id, Some("apotheosis"));
+    }
+
+    #[test]
+    fn books_only_jar_is_scanned_only_when_books_enabled() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("mcmod-scan-books-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("demo.jar");
+        {
+            let file = std::fs::File::create(&jar).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file(
+                "assets/demo/patchouli_books/demo/en_us/categories/x.json",
+                options,
+            )
+            .unwrap();
+            zip.write_all(br#"{"name":"Ruby","icon":"minecraft:emerald"}"#)
+                .unwrap();
+            zip.finish().unwrap();
+        }
+
+        let make_opts = |books: bool| crate::scan::ScanOptions {
+            reuse_existing: false,
+            skip_non_latin: false,
+            books,
+            pack_path: None,
+            cache: None,
+            library: None,
+            library_mode: crate::settings::LibraryMode::Auto,
+        };
+        let report = crate::scan::scan(&dir, &mut make_opts(true));
+        assert_eq!(report.mods.len(), 1);
+        let m = &report.mods[0];
+        assert!(m.has_content());
+        assert!(!m.has_langs());
+        assert_eq!(m.book_pages, 1);
+        assert_eq!(m.book_todo, 1);
+        assert_eq!(m.book_strings, 1);
+        assert_eq!(report.jars_without_lang, 0);
+
+        let report = crate::scan::scan(&dir, &mut make_opts(false));
+        assert!(report.mods.is_empty());
+        assert_eq!(report.jars_without_lang, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

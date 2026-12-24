@@ -1,7 +1,8 @@
 # Архитектура MC Mods RU
 
 Документ описывает, из чего состоит приложение, как проходит строка от `.jar` до ресурспака
-и где что хранится. Актуально на 24.12.2026 (71 тест, схема библиотеки v1, `PROMPT_VERSION = "v2"`).
+и где что хранится. Актуально на 24.12.2026 (82 теста, схема библиотеки v1, `PROMPT_VERSION = "v2"`,
+книги Patchouli переведены и встроены в общий пайплайн).
 
 ## 1. Общая картина
 
@@ -16,6 +17,7 @@ flowchart TD
 
     subgraph CORE["Пайплайн"]
         SCAN["scan.rs<br/>обход mods и разбор .jar"]
+        BOOKS["books.rs<br/>книги Patchouli<br/>en_us → ru_ru"]
         LANG["lang.rs<br/>JSON / .lang / BOM / cp1251"]
         SRC["packsource.rs<br/>чтение ru_ru из zip"]
         TR["translate.rs<br/>очередь · батчи · повторы · дозапрос"]
@@ -29,12 +31,15 @@ flowchart TD
     FP --> SCAN
     MT --> TR
     SCAN --> LANG
+    SCAN --> BOOKS
     SCAN --> SRC
     SCAN --> LIB
     SCAN -->|"ScanReport: ModEntry + строки"| TR
     TR --> TXT
     TR --> PR
     TR --> LIB
+    TR --> BOOKS
+    BOOKS --> PACK
     TR --> PACK
     TR --> GAME
     TR --> ST
@@ -51,25 +56,26 @@ CLI-команда (`--scan`, `--run`, `--library-*`, `--help`) или граф�
 
 | Файл | Строк | Ответственность |
 |---|---:|---|
-| `src/main.rs` | ~300 | Разбор аргументов CLI, печать отчётов, запуск eframe (`MC Mods RU`, 1120×760). |
-| `src/app.rs` | ~2110 | Всё окно egui: тема и шрифты, панель настроек, таблица модов, живой статус, спарклайн, журнал, тосты, диалоги выбора папок. |
-| `src/model.rs` | ~390 | `ModEntry`, `NamespaceLangs`, `ScanReport`, `LogLevel`, `LogLine`, `Phase`, `Progress` (+ сохранение/загрузка `progress.json`). |
-| `src/settings.rs` | ~350 | `Settings` и `ProviderKind`, значения по умолчанию, загрузка/сохранение `config.json`, `MCMOD_RU_HOME`, `config_dir`/`data_dir`, проверка HTTPS для OpenAI. |
-| `src/scan.rs` | ~400 | Рекурсивный обход `mods`, чтение метаданных (`fabric.mod.json`, `mods.toml`, `mcmod.info`), извлечение `en_us`/`ru_ru` из jar, слияние с готовым паком, подсчёт `todo`/библиотеки/кэша. |
+| `src/main.rs` | ~340 | Разбор аргументов CLI, печать отчётов, запуск eframe (`MC Mods RU`, 1120×760). |
+| `src/app.rs` | ~2280 | Всё окно egui: тема и шрифты, панель настроек, таблица модов (включая столбец «Книги»), живой статус, спарклайн, журнал, тосты, диалоги выбора папок. |
+| `src/model.rs` | ~415 | `ModEntry`, `NamespaceLangs`, `ScanReport`, `LogLevel`, `LogLine`, `Phase`, `Progress` (+ сохранение/загрузка `progress.json`), сводки `lang_summary`/`books_summary`. |
+| `src/settings.rs` | ~370 | `Settings` и `ProviderKind`, значения по умолчанию (`books = true`), загрузка/сохранение `config.json`, `MCMOD_RU_HOME`, `config_dir`/`data_dir`, проверка HTTPS для OpenAI. |
+| `src/scan.rs` | ~460 | Рекурсивный обход `mods`, чтение метаданных (`fabric.mod.json`, `mods.toml`, `mcmod.info`), извлечение `en_us`/`ru_ru` из jar, вызов `books::scan`, слияние с готовым паком, подсчёт `todo`/библиотеки/кэша. |
+| `src/books.rs` | ~980 | Книги Patchouli: пути `assets/<ns>/patchouli_books/<book>/en_us/<rel>.json` → `ru_ru`, пропуск готовых `ru_ru` и `use_resource_pack: false`, белый список ключей (без `macros` и служебных поддеревьев), `scan`, `collect_sources`, `translate_selected`/`translate_with` (кэш, батчи, отмена, лог), `BookTranslation`. |
 | `src/lang.rs` | ~180 | Разбор/сериализация JSON-локализаций (плоские и вложенные ключи), legacy `.lang`, BOM, декодирование cp1251, имена файлов `ru_ru.json` / `ru_RU.lang`. |
-| `src/packsource.rs` | ~90 | `load(&Path)` — чтение всех `assets/<ns>/lang/ru_ru.json` из выбранного zip (лимит 64 МиБ на запись). |
-| `src/text.rs` | ~700 | Защита жёстких токенов маркерами `[[n]]`, удаление/восстановление цветов `§x`, проверка баланса токенов, артефакты `%`, эвристики обрыва и `needs_translation`. |
-| `src/providers.rs` | ~510 | HTTP-клиент `ureq`: llama.cpp (`/v1/chat/completions`, `/v1/models`) и OpenAI-совместимый (`/chat/completions`, `/models`), structured output, разбор ответа, валидация переводов, повторы на уровне ошибок API. |
-| `src/translate.rs` | ~1650 | Оркестрация прогона: очередь, батчи, кэш `translations.json`, lookup в библиотеке, запросы, `judge`, дозапросы, `Retain`, запись пака, отчёт о пропусках, `Outcome`, события для UI. |
-| `src/library.rs` | ~1390 | SQLite-библиотека переводов (WAL): схема v1, `lookup_valid`, `put_global_batch`/`put_mod_batch`, harvest, импорт/экспорт JSONL, миграция старого кэша, статистика, `vacuum`. |
-| `src/pack.rs` | ~510 | `write_resource_pack` (новый zip), `update_resource_pack` (дописать в готовый), `pack.mcmeta`, санитизация имени, `.tmp` + `.bak`. |
-| `src/game.rs` | ~370 | Определение корня сборки и версии Minecraft, таблица `PACK_FORMATS`, `pack_format_for`, включение пака в `options.txt` (атомарно, с бэкапом). |
+| `src/packsource.rs` | ~100 | `load(&Path)` — чтение всех `assets/<ns>/lang/ru_ru.json` из выбранного zip (лимит 64 МиБ на запись). |
+| `src/text.rs` | ~720 | Защита жёстких токенов маркерами `[[n]]` (включая Patchouli `$(...)`), удаление/восстановление цветов `§x`, проверка баланса токенов, артефакты `%`, эвристики обрыва и `needs_translation`. |
+| `src/providers.rs` | ~520 | HTTP-клиент `ureq`: llama.cpp (`/v1/chat/completions`, `/v1/models`) и OpenAI-совместимый (`/chat/completions`, `/models`), structured output, разбор ответа, валидация переводов, повторы на уровне ошибок API. |
+| `src/translate.rs` | ~1905 | Оркестрация прогона: очередь, батчи, кэш `translations.json`, lookup в библиотеке, запросы, `judge` (включая книжную проверку `\n` и `Miss::LineBreaks`), `request_many` с ретраями, дозапросы, `Retain`, этап книг, запись пака (`write_pack_skeleton`/`append_entries`), отчёт о пропусках, `Outcome`, события для UI. |
+| `src/library.rs` | ~1450 | SQLite-библиотека переводов (WAL): схема v1, `lookup_valid`, `put_global_batch`/`put_mod_batch`, harvest, импорт/экспорт JSONL, миграция старого кэша, статистика, `vacuum`. |
+| `src/pack.rs` | ~690 | `write_resource_pack` / `write_pack_skeleton` (новый zip), `update_resource_pack` (дописать lang в готовый), `append_entries` (добавить/заменить файлы книг в существующем zip), `pack.mcmeta`, санитизация имени, `.tmp` + `.bak`. |
+| `src/game.rs` | ~375 | Определение корня сборки и версии Minecraft, таблица `PACK_FORMATS`, `pack_format_for`, включение пака в `options.txt` (атомарно, с бэкапом). |
 | `scripts/clean_corrupted.mjs` | ~520 | Node.js 22+ скрипт чистки испорченных записей в `library.db` и `translations.json`. |
 
 Тесты (`#[cfg(test)]`) распределены по модулям: `text.rs` — 14, `providers.rs` — 11,
-`library.rs` — 10, `pack.rs` — 7, `game.rs` — 6, `lang.rs` — 5, `model.rs` — 5,
-`translate.rs` — 5, `settings.rs` — 4, `app.rs` — 2, `scan.rs` — 1, `packsource.rs` — 1.
-Итого **71 тест** (`cargo test`).
+`library.rs` — 10, `pack.rs` — 8, `books.rs` — 7, `game.rs` — 6, `translate.rs` — 6,
+`lang.rs` — 5, `model.rs` — 5, `settings.rs` — 5, `app.rs` — 2, `scan.rs` — 2,
+`packsource.rs` — 1. Итого **82 теста** (`cargo test`).
 
 ## 3. Путь одной строки
 
@@ -103,7 +109,8 @@ CLI-команда (`--scan`, `--run`, `--library-*`, `--help`) или граф�
      латиницы и брендов/аббревиатур, оставленных как есть;
    - `has_token_artifacts` — ловит мусор вида `%CУрон`, `50% c% шанс`, `% o`;
    - `looks_truncated` — потерянные цифры, висячий предлог/союз, хвостовой пробел и т. п.;
-   - классификация промахов: `Absent`, `Broken`, `Empty`, `Untranslated`, `Truncated`.
+   - классификация промахов: `Absent`, `Broken`, `Empty`, `Untranslated`, `Truncated`,
+     `LineBreaks` (для книг — число `\n` не совпало с исходником, подпись «сбиты переводы строк»).
 5. **Повторы и дозапросы**
    - до 3 попыток на батч (повтор при фатальных 4xx не делается, 429/5xx — да;
      задержка `retry_after` или экспоненциальная `2^attempt` с);
@@ -119,6 +126,41 @@ CLI-команда (`--scan`, `--run`, `--library-*`, `--help`) или граф�
      (`Absent`/`Broken`/`Truncated`/`Empty`/`Untranslated` → русские подписи);
    - в конце — `VACUUM` библиотеки и итоговая статистика в лог.
 
+### Книги Patchouli (`books.rs`)
+
+- **Скан (`books::scan`)** вызывается из `scan_jar`, если `ScanOptions.books` (настройка
+  `settings.books`). Ищет `assets/<ns>/patchouli_books/<book>/en_us/<rel>.json`; путь
+  валидируется (без `..`, `\`, `:`, только `.json`). Страницы с готовым
+  `ru_ru`-файлом в jar и книги с `"use_resource_pack": false` в
+  `data/<ns>/patchouli_books/<book>/book.json` пропускаются. `book_pages` — страницы
+  хотя бы с одной переводимой строкой, `book_strings` — число строк, `book_todo` — страницы
+  к переводу. Моды только с книгами попадают в список (ошибка битого lang-файла снимается).
+- **Белый список строк**: `name`, `description`, `title`, `text`, `extra_text`, `link_text`,
+  `subtitle`, `landing_text` на любой глубине. Поддеревья `macros`, `icon`, `flag`, `category`,
+  `type`, `item`, `recipe*`, `entity`, `images`, `url`, `advancement`, `trigger`, `entries`,
+  `multiblock`, `anchor`, `sortnum`, `x`, `y`, `priority`, `secret`, `turnin`, `book_texture`,
+  `model`, `creative_tab`, `use_blocky_font`, `show_progress`, `use_resource_pack`, `i18n`
+  и ключи `*_color` не обходятся вовсе. Пропускаются пустые строки, `needs_translation() == false`,
+  строки без пробелов с `:` или `.` (id/lang-ключи) и строки, где кириллица есть вне токенов.
+- **Перевод (`books::translate_selected` → `translate_with`)**: заново открывает jar по
+  `ModEntry.source_path`, читает страницу (лимит 8 МиБ), берёт уникальные строки. Сначала
+  ищет их в общем с lang кэше (кэш-хит принимается только при совпадении числа `\n`),
+  остальное режет на батчи (`settings.batch_size`, бюджет 4200 символов, `BOOK_CHAR_BUDGET`)
+  и зовёт `request_many(..., book = true)` — промпт с правилами про маркеры `[[n]]` и
+  «не длиннее оригинала», `judge` дополнительно требует совпадения числа `\n`.
+  Результаты кладутся в кэш; неудачные строки логируются и не меняют исходник.
+- **Запись**: изменённые страницы сериализуются `to_vec_pretty` + `\n` в
+  `assets/<ns>/patchouli_books/<book>/ru_ru/<rel>.json`; путь в паке — зеркальный.
+  `books::collect_sources` возвращает исходные строки книг, чтобы `prune_dead_keys` не удалил
+  их из общего кэша.
+- **Пак**: если lang-строк нет, а книги есть, создаётся `write_pack_skeleton` (zip с одним
+  `pack.mcmeta`); в готовый пак (`existing_pack`) lang-файлы не пишутся, только книги.
+  Затем `pack::append_entries` добавляет/заменяет страницы, сохраняя остальные записи и
+  `pack.mcmeta`, через `.tmp` + rename (`.bak` — если его ещё нет).
+- **Отчёт и итоги**: `Outcome.book_pages` (записанные страницы), `Outcome.book_strings`
+  (переведённые строки); в `translation-report.json` добавлены `book_pages` и `book_strings`.
+  Исходные строки книг не пишутся в `library.db` — только в общий кэш переводов.
+
 ## 4. Хранение данных
 
 `config_dir()` = `%APPDATA%\mcmod-ru`, если не задана переменная `MCMOD_RU_HOME`
@@ -127,11 +169,11 @@ CLI-команда (`--scan`, `--run`, `--library-*`, `--help`) или граф�
 | Файл | Формат | Примечания |
 |---|---|---|
 | `config.json` | JSON `Settings` | tmp+rename, бэкап `config.json.bak`; BOM снимается; битый конфиг → копия `.json.bad` и значения по умолчанию. Старые поля (`Ollama`, `ollama_url`, `ollama_model`, `glossary_path`, `install_to_game`) читаются/игнорируются. |
-| `cache/translations.json` | `{ metadata: {model, prompt_version, salt}, entries: { "<sha256(salt+0+text)>": "перевод" } }` | Лимит чтения 64 МиБ; соль = `"<model>|<PROMPT_VERSION>|"`; при несовпадении соли кэш очищается; повреждённый файл → `translations.json.bad`; мёртвые ключи удаляются. |
-| `library/library.db` | SQLite, WAL, `user_version = 1` | Таблицы `global_entries` и `mod_entries`; см. ниже. |
+| `cache/translations.json` | `{ metadata: {model, prompt_version, salt}, entries: { "<sha256(salt+0+text)>": "перевод" } }` | Лимит чтения 64 МиБ; соль = `"<model>\|<PROMPT_VERSION>\|"`; при несовпадении соли кэш очищается; повреждённый файл → `translations.json.bad`; мёртвые ключи удаляются. Общий для lang и страниц книг Patchouli. |
+| `library/library.db` | SQLite, WAL, `user_version = 1` | Таблицы `global_entries` и `mod_entries`; см. ниже. Переводы книг сюда не пишутся. |
 | `progress/progress.json` | JSON `Progress` | Рантайм-поля (`phase`, счётчики, батчи) помечены `#[serde(skip)]` и в файл не пишутся. |
-| `<pack>.zip` | zip | `pack.mcmeta` (`pack_format`, `description`), `assets/<ns>/lang/ru_ru.json` (1.13+) или `ru_RU.lang` (1.12). |
-| `<pack>.translation-report.json` | JSON | Создаётся только при пропусках: `{pack, entries: [{namespace, key, mod_name, source, reason}]}`. |
+| `<pack>.zip` | zip | `pack.mcmeta` (`pack_format`, `description`), `assets/<ns>/lang/ru_ru.json` (1.13+) или `ru_RU.lang` (1.12), `assets/<ns>/patchouli_books/<book>/ru_ru/<rel>.json`. |
+| `<pack>.translation-report.json` | JSON | Создаётся при пропусках или переведённых книгах: `{pack, book_pages, book_strings, entries: [{namespace, key, mod_name, source, reason}]}`. |
 
 ### Схема `library.db` (v1)
 
@@ -175,6 +217,10 @@ CLI-команда (`--scan`, `--run`, `--library-*`, `--help`) или граф�
 - `update_resource_pack`: читает выбранный zip, сливает `ru_ru`-локализации по namespace
   (старые ключи сохраняются, новые/изменённые перезаписываются), дубли целевых путей
   отбрасываются, остальные записи копируются потоково как есть; перед заменой — `.zip.bak`.
+- `write_pack_skeleton`: zip только с `pack.mcmeta` — заготовка для книг, когда lang-строк нет.
+- `append_entries`: добавляет/заменяет произвольные файлы в существующем zip (страницы книг
+  Patchouli), сохраняя остальные записи и `pack.mcmeta`; пишет через `.tmp` + rename,
+  `.bak` создаёт, только если его ещё нет, дубли в переданном списке отсекает.
 - `enable_resourcepack`: ищет `resourcepacks/` рядом с `mods`, канонизирует пути и дописывает
   имя пака в `options.txt` (tmp+rename, бэкап `options.txt.bak`); при пустом `instance_root`
   пишет предупреждение.
@@ -208,5 +254,5 @@ CLI-команда (`--scan`, `--run`, `--library-*`, `--help`) или граф�
 
 ## 9. Что дальше
 
-Открытые пункты аудита (P2/P3) и спека книг Patchouli:
-[`docs/audit/README.md`](audit/README.md), [`docs/BOOKS_SPEC.md`](BOOKS_SPEC.md).
+Книги Patchouli реализованы по [BOOKS_SPEC.md](BOOKS_SPEC.md) (осталось проверить на
+Apotheosis и в игре). Открытые пункты аудита (P2/P3): [`docs/audit/README.md`](audit/README.md).

@@ -26,10 +26,37 @@ pub fn write_resource_pack(out_dir: &Path, spec: &PackSpec<'_>) -> Result<PathBu
     if spec.namespaces.values().all(BTreeMap::is_empty) {
         anyhow::bail!("нечего записывать: нет ни одного перевода");
     }
+    write_pack_archive(
+        out_dir,
+        spec.name,
+        spec.pack_format,
+        spec.description,
+        Some(spec.namespaces),
+    )
+}
+
+/// Создаёт ресурспак только с `pack.mcmeta` — заготовку под книги Patchouli,
+/// когда языковых строк для пака нет.
+pub fn write_pack_skeleton(
+    out_dir: &Path,
+    name: &str,
+    pack_format: u32,
+    description: &str,
+) -> Result<PathBuf> {
+    write_pack_archive(out_dir, name, pack_format, description, None)
+}
+
+fn write_pack_archive(
+    out_dir: &Path,
+    name: &str,
+    pack_format: u32,
+    description: &str,
+    namespaces: Option<&BTreeMap<String, BTreeMap<String, String>>>,
+) -> Result<PathBuf> {
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("не удалось создать папку {}", out_dir.display()))?;
 
-    let file_stem = sanitize_file_name(spec.name);
+    let file_stem = sanitize_file_name(name);
     let path = out_dir.join(format!("{file_stem}.zip"));
     // Пишем в tmp и подменяем после успешной записи: обрыв не должен убить старый пак.
     let tmp = path.with_extension("zip.tmp");
@@ -42,23 +69,25 @@ pub fn write_resource_pack(out_dir: &Path, spec: &PackSpec<'_>) -> Result<PathBu
 
     let meta = format!(
         "{{\n  \"pack\": {{\n    \"pack_format\": {},\n    \"description\": {}\n  }}\n}}\n",
-        spec.pack_format,
-        serde_json::to_string(spec.description).unwrap_or_else(|_| "\"Русификация модов\"".into())
+        pack_format,
+        serde_json::to_string(description).unwrap_or_else(|_| "\"Русификация модов\"".into())
     );
     zip.start_file("pack.mcmeta", options)?;
     zip.write_all(meta.as_bytes())?;
 
-    for (namespace, entries) in spec.namespaces {
-        if entries.is_empty() {
-            continue;
+    if let Some(namespaces) = namespaces {
+        for (namespace, entries) in namespaces {
+            if entries.is_empty() {
+                continue;
+            }
+            let list: Vec<(String, String)> = entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let name = lang_path(namespace, format_for(pack_format));
+            zip.start_file(name, options)?;
+            zip.write_all(render(format_for(pack_format), &list).as_bytes())?;
         }
-        let list: Vec<(String, String)> = entries
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let name = lang_path(namespace, format_for(spec.pack_format));
-        zip.start_file(name, options)?;
-        zip.write_all(render(format_for(spec.pack_format), &list).as_bytes())?;
     }
 
     zip.finish().map_err(|err| {
@@ -213,6 +242,84 @@ pub fn update_resource_pack(
         anyhow::bail!("нечего записывать: нет ни одного перевода");
     }
     // Резервная копия оригинала перед заменой (не затираем существующий .bak).
+    let backup = path.with_extension("zip.bak");
+    if !backup.exists() && path.exists() {
+        let _ = std::fs::copy(path, &backup);
+    }
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::anyhow!(
+            "не удалось заменить {} — закройте игру и повторите: {err}",
+            path.display()
+        )
+    })?;
+    Ok(path.to_path_buf())
+}
+
+/// Добавляет/заменяет файлы в существующем ресурспаке (например, страницы книг
+/// Patchouli), сохраняя остальные записи и `pack.mcmeta` как есть.
+/// Копирует zip через tmp + rename, `.bak` создаёт только если его ещё нет.
+pub fn append_entries(path: &Path, files: &[(String, Vec<u8>)]) -> Result<PathBuf> {
+    if files.is_empty() {
+        return Ok(path.to_path_buf());
+    }
+    let source =
+        File::open(path).with_context(|| format!("не удалось открыть {}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(source).context("некорректный zip")?;
+
+    let tmp = path.with_extension("zip.tmp");
+    let file =
+        File::create(&tmp).with_context(|| format!("не удалось создать {}", tmp.display()))?;
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .unix_permissions(0o644);
+
+    let mut provided: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    for (name, bytes) in files {
+        provided.insert(name.as_str(), bytes.as_slice());
+    }
+    let mut written: HashSet<String> = HashSet::new();
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        let name = name.to_string();
+        if name.ends_with('/') {
+            continue;
+        }
+        if let Some(bytes) = provided.get(name.as_str()) {
+            if written.insert(name.clone()) {
+                zip.start_file(name, options)?;
+                zip.write_all(bytes)?;
+            }
+            continue;
+        }
+        if !written.insert(name.clone()) {
+            continue;
+        }
+        const MAX_PACK_ENTRY: u64 = 512 * 1024 * 1024;
+        if entry.size() > MAX_PACK_ENTRY {
+            anyhow::bail!("слишком большая запись в ресурспаке: {name}");
+        }
+        zip.start_file(name.clone(), options)?;
+        std::io::copy(&mut entry, &mut zip)
+            .with_context(|| format!("не удалось скопировать запись {name}"))?;
+    }
+
+    for (name, bytes) in files {
+        if written.insert(name.clone()) {
+            zip.start_file(name.clone(), options)?;
+            zip.write_all(bytes)?;
+        }
+    }
+
+    zip.finish().map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        err
+    })?;
     let backup = path.with_extension("zip.bak");
     if !backup.exists() && path.exists() {
         let _ = std::fs::copy(path, &backup);
@@ -501,6 +608,84 @@ mod tests {
             .read_to_string(&mut lang)
             .unwrap();
         assert_eq!(lang, "item.a=Меч\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_entries_preserves_replaces_and_adds() {
+        let dir = std::env::temp_dir().join(format!("mcmod-pack-append-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pack.zip");
+        {
+            let file = File::create(&path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("pack.mcmeta", options).unwrap();
+            zip.write_all(b"{\"pack\":{\"pack_format\":15}}").unwrap();
+            zip.start_file("assets/demo/lang/ru_ru.json", options)
+                .unwrap();
+            zip.write_all(r#"{"item.a":"Меч"}"#.as_bytes()).unwrap();
+            zip.start_file(
+                "assets/demo/patchouli_books/demo/ru_ru/categories/old.json",
+                options,
+            )
+            .unwrap();
+            zip.write_all(br#"{"name":"Old"}"#).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let files = vec![
+            (
+                "assets/demo/patchouli_books/demo/ru_ru/categories/old.json".to_string(),
+                r#"{"name":"Новое"}"#.as_bytes().to_vec(),
+            ),
+            (
+                "assets/demo/patchouli_books/demo/ru_ru/categories/new.json".to_string(),
+                r#"{"name":"Добавлено"}"#.as_bytes().to_vec(),
+            ),
+        ];
+        append_entries(&path, &files).unwrap();
+        assert!(!dir.join("pack.zip.tmp").exists());
+        let backup = dir.join("pack.zip.bak");
+        assert!(backup.exists());
+
+        let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let mut meta = String::new();
+        zip.by_name("pack.mcmeta")
+            .unwrap()
+            .read_to_string(&mut meta)
+            .unwrap();
+        assert!(meta.contains("pack_format"));
+        let mut lang = String::new();
+        zip.by_name("assets/demo/lang/ru_ru.json")
+            .unwrap()
+            .read_to_string(&mut lang)
+            .unwrap();
+        assert_eq!(lang, r#"{"item.a":"Меч"}"#);
+        let mut old = String::new();
+        zip.by_name("assets/demo/patchouli_books/demo/ru_ru/categories/old.json")
+            .unwrap()
+            .read_to_string(&mut old)
+            .unwrap();
+        assert_eq!(old, r#"{"name":"Новое"}"#);
+        let mut new = String::new();
+        zip.by_name("assets/demo/patchouli_books/demo/ru_ru/categories/new.json")
+            .unwrap()
+            .read_to_string(&mut new)
+            .unwrap();
+        assert_eq!(new, r#"{"name":"Добавлено"}"#);
+
+        // В .bak остался оригинал до первой правки.
+        let mut original = zip::ZipArchive::new(File::open(&backup).unwrap()).unwrap();
+        let mut old_backup = String::new();
+        original
+            .by_name("assets/demo/patchouli_books/demo/ru_ru/categories/old.json")
+            .unwrap()
+            .read_to_string(&mut old_backup)
+            .unwrap();
+        assert_eq!(old_backup, r#"{"name":"Old"}"#);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

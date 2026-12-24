@@ -411,7 +411,7 @@ pub fn looks_truncated(source: &str, translated: &str) -> bool {
     false
 }
 
-fn has_cyrillic(text: &str) -> bool {
+pub(crate) fn has_cyrillic(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '\u{0400}'..='\u{04FF}'))
 }
 

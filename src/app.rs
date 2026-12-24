@@ -9,8 +9,8 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::game;
 use crate::model::{
-    LogLevel, LogLine, ModEntry, Phase, Progress, ScanReport, format_duration, lang_summary,
-    suggested_pack_name,
+    LogLevel, LogLine, ModEntry, Phase, Progress, ScanReport, books_summary, format_duration,
+    lang_summary, suggested_pack_name,
 };
 use crate::scan::ScanOptions;
 use crate::settings::{LibraryMode, ProviderKind, Settings};
@@ -28,6 +28,7 @@ enum SortKey {
     Id,
     Strings,
     Todo,
+    Books,
     Status,
 }
 
@@ -192,6 +193,7 @@ impl App {
         let mut opts = ScanOptions {
             reuse_existing: self.settings.reuse_existing,
             skip_non_latin: self.settings.skip_non_latin,
+            books: self.settings.books,
             pack_path: self.settings.pack_path(),
             cache: Some(crate::translate::open_cache(&self.settings)),
             library: crate::library::open_read_for_settings(&self.settings),
@@ -237,11 +239,12 @@ impl App {
         let selected: Vec<ModEntry> = self
             .mods
             .iter()
-            .filter(|m| m.selected && m.has_langs() && m.error.is_none())
+            .filter(|m| m.selected && m.has_content() && m.error.is_none())
             .cloned()
             .collect();
         if selected.is_empty() {
-            self.error = Some("Не выбрано ни одного мода с локализацией".into());
+            self.error =
+                Some("Не выбрано ни одного мода с локализацией или книгами Patchouli".into());
             return;
         }
         self.error = None;
@@ -397,43 +400,86 @@ impl App {
                     .started
                     .map(|started| started.elapsed().as_secs_f64())
                     .unwrap_or(0.0);
-                self.push_log_entry(
-                    LogLevel::Ok,
+                let books_only =
+                    outcome.total == 0 && (outcome.book_pages > 0 || outcome.book_strings > 0);
+                let books_note = if outcome.book_pages > 0 || outcome.book_strings > 0 {
                     format!(
-                        "Готово: переведено {}, из библиотеки {}, из кэша {}, ручные правки записаны {} · пропущено {} из {} · осталось английским: {}, нет в ответе: {}, битые маркеры: {}, обрыв перевода: {}, пусто: {}",
-                        outcome.translated,
-                        outcome.library_hits,
-                        outcome.cached,
-                        outcome.manual_back,
-                        outcome.skipped,
-                        outcome.total,
-                        outcome.untranslated,
-                        outcome.missing,
-                        outcome.broken,
-                        outcome.truncated,
-                        outcome.empty
-                    ),
-                );
-                let lost = outcome.untranslated
-                    + outcome.missing
-                    + outcome.broken
-                    + outcome.truncated
-                    + outcome.empty;
-                let text = if elapsed > 0.0 {
-                    format!(
-                        "Готово: переведено {} из {} · {} · без перевода {}",
-                        outcome.translated,
-                        outcome.total,
-                        format_duration(elapsed),
-                        lost
+                        " · книги: {} стр., {} {}",
+                        outcome.book_pages,
+                        outcome.book_strings,
+                        plural_lines(outcome.book_strings)
                     )
                 } else {
-                    format!(
-                        "Готово: переведено {} из {} · без перевода {}",
-                        outcome.translated, outcome.total, lost
-                    )
+                    String::new()
                 };
-                self.push_toast(LogLevel::Ok, text, Duration::from_secs(6));
+                let elapsed_part = if elapsed > 0.0 {
+                    format!(" · {}", format_duration(elapsed))
+                } else {
+                    String::new()
+                };
+                if books_only {
+                    self.push_log_entry(
+                        LogLevel::Ok,
+                        format!(
+                            "Готово: книги Patchouli — {} стр., {} {}{}",
+                            outcome.book_pages,
+                            outcome.book_strings,
+                            plural_lines(outcome.book_strings),
+                            elapsed_part
+                        ),
+                    );
+                    self.push_toast(
+                        LogLevel::Ok,
+                        format!(
+                            "Готово: книги Patchouli — {} стр., {} {}{}",
+                            outcome.book_pages,
+                            outcome.book_strings,
+                            plural_lines(outcome.book_strings),
+                            elapsed_part
+                        ),
+                        Duration::from_secs(6),
+                    );
+                } else {
+                    self.push_log_entry(
+                        LogLevel::Ok,
+                        format!(
+                            "Готово: переведено {}, из библиотеки {}, из кэша {}, ручные правки записаны {} · пропущено {} из {} · осталось английским: {}, нет в ответе: {}, битые маркеры: {}, обрыв перевода: {}, пусто: {}{}",
+                            outcome.translated,
+                            outcome.library_hits,
+                            outcome.cached,
+                            outcome.manual_back,
+                            outcome.skipped,
+                            outcome.total,
+                            outcome.untranslated,
+                            outcome.missing,
+                            outcome.broken,
+                            outcome.truncated,
+                            outcome.empty,
+                            books_note
+                        ),
+                    );
+                    let lost = outcome.untranslated
+                        + outcome.missing
+                        + outcome.broken
+                        + outcome.truncated
+                        + outcome.empty;
+                    let text = if elapsed > 0.0 {
+                        format!(
+                            "Готово: переведено {} из {} · {} · без перевода {}{}",
+                            outcome.translated,
+                            outcome.total,
+                            format_duration(elapsed),
+                            lost,
+                            books_note
+                        )
+                    } else {
+                        format!(
+                            "Готово: переведено {} из {} · без перевода {}{}",
+                            outcome.translated, outcome.total, lost, books_note
+                        )
+                    };
+                    self.push_toast(LogLevel::Ok, text, Duration::from_secs(6));
+                }
                 // Пишем путь к ресурспаку только для пакетов, созданных приложением.
                 // Для готового пака пользователя (existing_pack) путь не сохраняется,
                 // чтобы следующий запуск в обычном режиме не удалил чужой zip.
@@ -490,6 +536,7 @@ impl App {
         self.warnings = report.warnings.clone();
         let total = report.mods.len();
         let with_lang = report.mods.iter().filter(|m| m.has_langs()).count();
+        let with_books = report.mods.iter().filter(|m| m.book_pages > 0).count();
         // Выбор модов переживает обновление списка: сравниваем по имени файла.
         let previous: std::collections::HashMap<String, bool> = self
             .mods
@@ -518,21 +565,31 @@ impl App {
             }
         }
         self.push_log(format!(
-            "Найдено модов: {total}, с локализацией: {with_lang}, без локализации: {}",
+            "Найдено модов: {total}, с локализацией: {with_lang}, с книгами: {with_books}, без en_us и книг: {}",
             self.jars_without_lang
         ));
         for warning in self.warnings.clone() {
             self.push_log_level(LogLevel::Warn, warning);
         }
         let (_, _, todo) = lang_summary(&self.mods, true);
-        self.push_toast(
-            LogLevel::Info,
+        let (book_pages, book_strings, book_todo) = books_summary(&self.mods, true);
+        if book_pages > 0 {
+            self.push_log(format!(
+                "Книги Patchouli: {book_pages} стр., {book_strings} строк (к переводу {book_todo} стр.)"
+            ));
+        }
+        let toast_text = if book_pages > 0 {
+            format!(
+                "Список обновлён: {total} модов · к переводу {todo} {} · книг {book_pages} стр. ({book_todo} к переводу)",
+                plural_lines(todo)
+            )
+        } else {
             format!(
                 "Список обновлён: {total} модов · к переводу {todo} {}",
                 plural_lines(todo)
-            ),
-            Duration::from_secs(3),
-        );
+            )
+        };
+        self.push_toast(LogLevel::Info, toast_text, Duration::from_secs(3));
     }
 }
 
@@ -973,6 +1030,14 @@ impl App {
                         &mut self.settings.skip_non_latin,
                         "Пропускать строки без латиницы",
                     );
+                    let had_books = self.settings.books;
+                    ui.checkbox(&mut self.settings.books, "Переводить книги Patchouli")
+                        .on_hover_text(
+                            "Ищет страницы en_us в книгах Patchouli и кладёт переводы ru_ru в тот же ресурспак. Книги с готовым ru_ru и с use_resource_pack: false пропускаются.",
+                        );
+                    if self.settings.books != had_books {
+                        self.start_scan();
+                    }
 
                     ui.separator();
                     ui.label(RichText::new("Ресурспак").strong());
@@ -1170,22 +1235,48 @@ impl App {
                             }
                         }
                     } else {
-                        let (jars, strings, todo) = lang_summary(&self.mods, true);
+                        let (_, strings, todo) = lang_summary(&self.mods, true);
+                        let selected_mods = self
+                            .mods
+                            .iter()
+                            .filter(|m| m.selected && m.has_content() && m.error.is_none())
+                            .count();
+                        let (_, _, book_todo) = books_summary(&self.mods, true);
+                        let has_work = todo > 0 || book_todo > 0;
+                        let button_text = match (todo > 0, book_todo > 0) {
+                            (true, true) => format!("Перевести {todo} строк и {book_todo} стр. книг"),
+                            (true, false) => format!("Перевести {todo} строк"),
+                            (false, true) => format!("Перевести {book_todo} стр. книг"),
+                            (false, false) => "Перевести".to_string(),
+                        };
                         if ui
                             .add_enabled(
-                                !self.scanning && todo > 0,
-                                egui::Button::new(format!("Перевести {todo} строк")),
+                                !self.scanning && has_work,
+                                egui::Button::new(button_text),
                             )
                             .clicked()
                         {
                             self.start_job();
                         }
-                        ui.label(
-                            RichText::new(format!(
-                                "выбрано: {jars} мод. · {strings} строк · {todo} к переводу"
-                            ))
-                            .weak(),
-                        );
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "выбрано: {selected_mods} мод. · {strings} строк · {todo} к переводу"
+                                ))
+                                .weak(),
+                            );
+                            let (book_pages, book_strings, book_todo) =
+                                books_summary(&self.mods, true);
+                            if book_pages > 0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Книги: {book_pages} страниц, {book_strings} строк · к переводу {book_todo} стр."
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                        });
                     }
                 });
 
@@ -1240,6 +1331,19 @@ impl App {
             match p.phase {
                 Phase::Idle | Phase::Prepare => {
                     parts.push("Подготовка: читаю кэш и библиотеку…".into())
+                }
+                Phase::Books => {
+                    if p.batch_index > 0 {
+                        parts.push(format!(
+                            "Книга {}/{} · {} {}",
+                            p.batch_index,
+                            p.batch_total.max(p.batch_index),
+                            p.batch_size,
+                            plural_lines(p.batch_size)
+                        ));
+                    } else {
+                        parts.push("Книги: читаю страницы…".into());
+                    }
                 }
                 Phase::Build => parts.push("Сборка ресурспака…".into()),
                 _ => {
@@ -1303,6 +1407,28 @@ impl App {
     /// Конвейер этапов текущего батча и живые счётчики.
     fn stats_row(&self, ui: &mut egui::Ui) {
         let p = &self.progress;
+        if p.phase == Phase::Books {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Книги Patchouli: перевод страниц")
+                        .small()
+                        .weak(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "страница {} из {} · строк на странице {}",
+                            p.batch_index,
+                            p.batch_total.max(p.batch_index),
+                            p.batch_size
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                });
+            });
+            return;
+        }
         let dark = ui.visuals().dark_mode;
         let accent = accent_color(dark);
         ui.horizontal(|ui| {
@@ -1544,7 +1670,7 @@ impl App {
                     .clicked()
                 {
                     for m in &mut self.mods {
-                        if m.has_langs() {
+                        if m.has_content() {
                             m.selected = true;
                         }
                     }
@@ -1562,10 +1688,10 @@ impl App {
                     .clicked()
                 {
                     for m in &mut self.mods {
-                        m.selected = m.has_langs() && m.todo > 0;
+                        m.selected = m.has_content() && (m.todo > 0 || m.book_todo > 0);
                     }
                 }
-                ui.checkbox(&mut self.hide_without_lang, "Скрыть без локализации");
+                ui.checkbox(&mut self.hide_without_lang, "Скрыть без локализации/книг");
                 if self.scanning {
                     ui.spinner();
                     ui.label("Сканирую…");
@@ -1589,7 +1715,7 @@ impl App {
                 .mods
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| !self.hide_without_lang || m.has_langs() || m.error.is_some())
+                .filter(|(_, m)| !self.hide_without_lang || m.has_content() || m.error.is_some())
                 .collect();
             rows.sort_by(|(_, a), (_, b)| {
                 let ord = compare_mods(a, b, sort_key);
@@ -1621,6 +1747,7 @@ impl App {
                         .column(Column::initial(170.0).at_least(80.0).clip(true))
                         .column(Column::initial(70.0).at_least(50.0))
                         .column(Column::initial(100.0).at_least(70.0))
+                        .column(Column::initial(80.0).at_least(60.0))
                         .column(Column::remainder().at_least(90.0).clip(true))
                         .header(22.0, |mut header| {
                             header.col(|ui| {
@@ -1665,6 +1792,15 @@ impl App {
                             header.col(|ui| {
                                 sortable_header(
                                     ui,
+                                    "Книги",
+                                    SortKey::Books,
+                                    &mut sort_key,
+                                    &mut sort_asc,
+                                );
+                            });
+                            header.col(|ui| {
+                                sortable_header(
+                                    ui,
                                     "Статус",
                                     SortKey::Status,
                                     &mut sort_key,
@@ -1677,7 +1813,7 @@ impl App {
                                 let (index, m) = rows[row.index()];
                                 row.col(|ui| {
                                     let mut checked = m.selected;
-                                    ui.add_enabled_ui(m.has_langs() && m.error.is_none(), |ui| {
+                                    ui.add_enabled_ui(m.has_content() && m.error.is_none(), |ui| {
                                         if ui.checkbox(&mut checked, "").changed() {
                                             toggled = Some((index, checked));
                                         }
@@ -1686,7 +1822,7 @@ impl App {
                                 row.col(|ui| {
                                     ui.add(
                                         egui::Label::new(RichText::new(&m.name).color(
-                                            if m.has_langs() {
+                                            if m.has_content() {
                                                 ui.visuals().text_color()
                                             } else {
                                                 ui.visuals().weak_text_color()
@@ -1717,24 +1853,56 @@ impl App {
                                     if !m.has_langs() {
                                         ui.label("—");
                                     } else if m.todo == 0 {
-                                        ui.label(
-                                            RichText::new("переведён")
-                                                .color(Color32::from_rgb(38, 145, 132)),
-                                        )
-                                        .on_hover_text(
-                                            "Все строки уже есть в моде или в выбранном ресурспаке",
-                                        );
+                                        if m.book_todo > 0 {
+                                            ui.label("0").on_hover_text(
+                                                "Строки интерфейса переведены; остались страницы книг — смотрите столбец «Книги»",
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new("переведён")
+                                                    .color(Color32::from_rgb(38, 145, 132)),
+                                            )
+                                            .on_hover_text(
+                                                "Все строки уже есть в моде или в выбранном ресурспаке",
+                                            );
+                                        }
                                     } else {
                                         ui.label(m.todo.to_string())
                                             .on_hover_text("Столько строк ещё нужно перевести");
                                     }
                                 });
                                 row.col(|ui| {
+                                    if m.book_pages == 0 {
+                                        ui.label("—");
+                                    } else if m.book_todo == 0 {
+                                        ui.label(
+                                            RichText::new(format!("{} ✓", m.book_pages))
+                                                .color(Color32::from_rgb(38, 145, 132)),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Страниц книг: {} · строк: {}",
+                                            m.book_pages, m.book_strings
+                                        ));
+                                    } else {
+                                        let text = if m.book_todo == m.book_pages {
+                                            m.book_pages.to_string()
+                                        } else {
+                                            format!("{}/{}", m.book_pages - m.book_todo, m.book_pages)
+                                        };
+                                        ui.label(text).on_hover_text(format!(
+                                            "Страниц книг: {} · строк: {} · к переводу: {}",
+                                            m.book_pages, m.book_strings, m.book_todo
+                                        ));
+                                    }
+                                });
+                                row.col(|ui| {
                                     let color = if m.error.is_some() {
                                         Color32::from_rgb(190, 72, 72)
-                                    } else if m.has_langs() && m.todo == 0 {
+                                    } else if m.has_content() && m.todo == 0 && m.book_todo == 0 {
                                         Color32::from_rgb(38, 145, 132)
-                                    } else if m.has_langs() && m.todo == m.strings {
+                                    } else if (m.has_langs() && m.todo == m.strings)
+                                        || (!m.has_langs() && m.book_pages > 0)
+                                    {
                                         Color32::from_rgb(177, 124, 35)
                                     } else {
                                         ui.visuals().weak_text_color()
@@ -1791,6 +1959,7 @@ fn compare_mods(a: &ModEntry, b: &ModEntry, key: SortKey) -> std::cmp::Ordering 
         SortKey::Id => a.mod_id.to_lowercase().cmp(&b.mod_id.to_lowercase()),
         SortKey::Strings => a.strings.cmp(&b.strings),
         SortKey::Todo => a.todo.cmp(&b.todo),
+        SortKey::Books => a.book_pages.cmp(&b.book_pages),
         SortKey::Status => status_key(a)
             .to_lowercase()
             .cmp(&status_key(b).to_lowercase()),
@@ -1801,8 +1970,8 @@ fn compare_mods(a: &ModEntry, b: &ModEntry, key: SortKey) -> std::cmp::Ordering 
 fn status_key(m: &ModEntry) -> String {
     if let Some(err) = &m.error {
         format!("ошибка: {err}")
-    } else if !m.has_langs() {
-        "нет en_us".to_string()
+    } else if !m.has_content() {
+        "нет en_us/книг".to_string()
     } else if m.version.is_empty() {
         String::new()
     } else {

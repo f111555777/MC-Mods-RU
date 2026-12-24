@@ -1,6 +1,9 @@
 # Перевод книг Patchouli — спека для исполнителя
 
-Статус: спайк подтверждён в игре 20.12.2026 (Apotheosis, категория «Adventure Module» — ресурспак с `ru_ru`-страницей перекрыл en_us).
+> [!NOTE]
+> **Статус:** ✅ реализовано 24.12.2026. Спайк подтверждён в игре 20.12.2026 (Apotheosis,
+> категория «Adventure Module» — ресурспак с `ru_ru`-страницей перекрыл en_us).
+> Итоги и отличия от плана — в разделе [«Статус реализации»](#статус-реализации-24122026).
 
 ## Доказано
 
@@ -61,7 +64,7 @@
 
 Новый модуль `src/books.rs`:
 
-1. `pub fn translate_selected(mods, settings, translator, tx, cancel) -> Result<Vec<(String, Vec<u8>)>>` — для каждого выбранного мода заново открыть jar (путь уже есть в `ModEntry.file_name`), читать страницы по одной, `serde_json::Value`, обойти, перевести строки из белого списка, записать обратно, `to_string_pretty`, вернуть `(путь_в_паке, байты)`.
+1. `pub fn translate_selected(...)` — для каждого выбранного мода заново открыть jar (полный путь хранится в `ModEntry.source_path`), читать страницы по одной, `serde_json::Value`, обойти, перевести строки из белого списка, записать обратно, `to_string_pretty`, вернуть файлы для пака (`Result<Option<BookTranslation>>`, `None` — отмена).
 2. Переиспользовать `translate.rs::request_many` и `judge` — сделать их `pub(crate)`, не копировать retry-логику.
 3. Батчи: одна страница на запрос (2–4 КБ), либо по `char_budget` как в lang.
 4. Промпт: `build_prompt` + два правила для книг: (а) сохраняй маркеры `[[n]]`; (б) перевод не длиннее оригинала — текст страницы Patchouli при переполнении обрезается.
@@ -100,6 +103,37 @@ pub fn append_entries(path: &Path, files: &[(String, Vec<u8>)]) -> Result<PathBu
 - Книги с `use_resource_pack: false` и книги 1.16–1.18 (страницы в `data/`) не поддерживаются.
 - Переполнение страниц: русский длиннее, Patchouli обрезает. Смягчение — правило промпта; разбиение страниц не делать.
 - GuideME и другие форматы книг — вне рамок.
+- Переводы книг живут в общем JSON-кэше (`translations.json`) и чистятся вместе с ним при смене модели/промпта; в SQLite-библиотеку `library.db` они не записываются (в спеке не требовалось).
+
+## Статус реализации (24.12.2026)
+
+- [x] `token_re` защищает `$(...)`; тест `protects_patchouli_syntax`.
+- [x] `books::scan`: страницы без готового `ru_ru`, включённые книги (`use_resource_pack != false`),
+      только страницы с переводимыми строками; счётчики в `ModEntry` и UI (столбец «Книги»,
+      строка «Книги: N страниц, M строк · к переводу K стр.»).
+- [x] `books::translate_selected` / `translate_with`: белый список ключей, обход `macros` и
+      служебных поддеревьев, общий кэш с lang, батчи по `batch_size` и 4200 символов, отмена,
+      логи, `judge(book = true)` с проверкой числа `\n` (`Miss::LineBreaks` — «сбиты переводы строк»).
+- [x] `pack::append_entries` + `write_pack_skeleton` (пак только с `pack.mcmeta` для книг без lang),
+      вызов после сборки/дописывания lang-пака.
+- [x] `settings.books` (по умолчанию `true`), чекбокс «Переводить книги Patchouli» с пересканом,
+      `Outcome` и `report.json` (`book_pages`, `book_strings`), CLI `--scan`/`--run`/`--dry-run`.
+- [x] Тесты: `whitelist_changes_only_text_fields`, `ids_and_lang_keys_are_not_queued`,
+      `cyrillic_inside_macro_token_does_not_skip_english_prose`, `macros_subtree_is_untouched`,
+      `page_paths_are_validated`, `fake_jar_is_scanned_and_packed`, `cache_hit_skips_model_call`,
+      `judge_book_rejects_changed_line_breaks`, `books_only_jar_is_scanned_only_when_books_enabled`,
+      `append_entries_preserves_replaces_and_adds`, `books_flag_is_read_from_config`.
+      Всего **82/82** теста.
+- [ ] Прогон на Apotheosis (133 страницы) и проверка книги в игре — после сборки тестовой сборки.
+
+Отличия от плана (в пользу надёжности):
+
+- Книги переоткрываются по `ModEntry.source_path`, а не по `file_name`.
+- Кэш-хит для книги принимается только при совпадении числа `\n` с исходником.
+- Русские имена макросов внутри `$(...)` не считаются «уже переведённой строкой»: кириллица
+  проверяется в тексте вне токенов.
+- `request_many` получил собственный цикл повторов (3 попытки, `retry_after`/backoff ≤ 60 с),
+  чтобы книги и дозапросы lang не дублировали retry-логику.
 
 ## Порядок работ
 

@@ -80,6 +80,10 @@ pub struct Settings {
     /// Одноразово перенести старый translations.json (по текущим model/prompt).
     pub library_migrate_legacy: bool,
 
+    /// Переводить книги Patchouli (en_us → ru_ru в тот же ресурспак).
+    #[serde(default = "default_true")]
+    pub books: bool,
+
     pub pack_name: String,
     /// Подставлять имя пака по выбранным модам (иначе берётся pack_name как есть).
     pub auto_pack_name: bool,
@@ -101,6 +105,10 @@ pub struct Settings {
     /// Папка для сохранения прогресса перевода.
     #[serde(default = "default_progress_dir")]
     pub progress_dir: Option<PathBuf>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_progress_dir() -> Option<PathBuf> {
@@ -132,6 +140,7 @@ impl Default for Settings {
             library_mode: LibraryMode::Auto,
             library_harvest: true,
             library_migrate_legacy: true,
+            books: true,
             pack_name: "mody-ru (RU)".into(),
             auto_pack_name: true,
             last_pack_path: None,
@@ -347,5 +356,12 @@ mod tests {
         let json = r#"{"glossary_path":"glossary.txt","install_to_game":true,"pack_format":34}"#;
         let parsed = parse_config(json.as_bytes()).expect("старые поля не должны ломать конфиг");
         assert_eq!(parsed.pack_format, 34);
+        assert!(parsed.books, "книги Patchouli включены по умолчанию");
+    }
+
+    #[test]
+    fn books_flag_is_read_from_config() {
+        let parsed = parse_config(br#"{"books":false}"#).expect("конфиг должен читаться");
+        assert!(!parsed.books);
     }
 }

@@ -56,6 +56,8 @@ pub struct Outcome {
     pub broken: usize,
     pub truncated: usize,
     pub empty: usize,
+    pub book_pages: usize,
+    pub book_strings: usize,
     pub report_path: Option<PathBuf>,
 }
 
@@ -127,6 +129,20 @@ impl Cache {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
+    }
+
+    /// Кэш для тестов: пишет во временную папку, не трогая рабочие данные.
+    #[cfg(test)]
+    pub(crate) fn for_tests(tag: &str) -> Self {
+        Self {
+            path: std::env::temp_dir().join(format!(
+                "mcmod-books-test-{}-{tag}.json",
+                std::process::id()
+            )),
+            entries: HashMap::new(),
+            dirty: false,
+            model_salt: cache_salt("test-model"),
+        }
     }
 
     pub fn get(&self, text: &str) -> Option<&String> {
@@ -251,12 +267,12 @@ fn begin_phase(tx: &Sender<Event>, progress: &mut Progress, phase: Phase) {
     let _ = tx.send(Event::Progress(progress.clone()));
 }
 
-enum HitKind {
+pub(crate) enum HitKind {
     Library,
     Cache,
 }
 
-fn resolve_translation(
+pub(crate) fn resolve_translation(
     library: Option<&mut Library>,
     cache: &Cache,
     source: &str,
@@ -370,6 +386,10 @@ fn run_job_inner(
         .with_context(|| format!("не удалось создать папку {}", out_dir.display()))?;
 
     // 1. Собираем namespace -> строки (source), объединяя моды с общим namespace.
+    let has_book_work = settings.books
+        && mods
+            .iter()
+            .any(|m| m.selected && m.error.is_none() && m.book_pages > 0);
     let mut namespaces: BTreeMap<String, NamespaceData> = BTreeMap::new();
     for m in mods {
         if !m.selected || m.error.is_some() {
@@ -390,8 +410,8 @@ fn run_job_inner(
             }
         }
     }
-    if namespaces.is_empty() {
-        anyhow::bail!("не выбрано ни одного мода с локализацией");
+    if namespaces.is_empty() && !has_book_work {
+        anyhow::bail!("не выбрано ни одного мода с локализацией или книгами Patchouli");
     }
 
     // 2. Что нужно перевести.
@@ -697,12 +717,16 @@ fn run_job_inner(
     }
 
     // Вычищаем мёртвые ключи кэша: исходники, которых больше нет в прогоне.
-    let all_sources: Vec<String> = namespaces
+    // Строки книг живут в том же кэше, поэтому их тоже считаем живыми.
+    let mut all_sources: Vec<String> = namespaces
         .values()
         .flat_map(|data| data.entries.keys().cloned())
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
+    if has_book_work {
+        all_sources.extend(crate::books::collect_sources(mods));
+    }
     cache.prune_dead_keys(&all_sources);
 
     let mut total = queue.len();
@@ -767,13 +791,22 @@ fn run_job_inner(
     };
     let _ = tx.send(Event::Progress(progress.clone()));
 
-    if total > 0 {
+    let translator = if total > 0 || has_book_work {
         let translator = Translator::new(settings);
         log_at(
             tx,
             LogLevel::Model,
             format!("Провайдер: {}", translator.describe()),
         );
+        Some(translator)
+    } else {
+        None
+    };
+
+    if total > 0 {
+        let translator = translator
+            .as_ref()
+            .expect("переводчик создан, когда есть строки для перевода");
         let _ = progress.save();
 
         let batches = make_batches(&queue, settings.batch_size.max(1), 4200);
@@ -795,7 +828,7 @@ fn run_job_inner(
             let texts: Vec<String> = batch.iter().map(|i| queue[*i].clone()).collect();
             let protected: Vec<(String, Vec<String>)> = texts.iter().map(|t| protect(t)).collect();
             let payload: Vec<String> = protected.iter().map(|p| p.0.clone()).collect();
-            let prompt = build_prompt(&payload);
+            let prompt = build_prompt(&payload, false);
             let schema = response_schema(payload.len());
 
             progress.batch_index = batch_index + 1;
@@ -869,7 +902,7 @@ fn run_job_inner(
                     let mut resolved: Vec<Option<String>> = Vec::with_capacity(batch.len());
                     let mut reasons: Vec<Miss> = Vec::with_capacity(batch.len());
                     for (position, slot) in parsed.into_iter().enumerate() {
-                        match judge(slot, &queue[batch[position]], &protected[position].1) {
+                        match judge(slot, &queue[batch[position]], &protected[position].1, false) {
                             Ok(value) => {
                                 resolved.push(Some(value));
                                 reasons.push(Miss::Absent);
@@ -918,9 +951,11 @@ fn run_job_inner(
                             retry_requests += 1;
                             begin_phase(tx, &mut progress, Phase::Recover);
                             let second = request_many(
-                                &translator,
+                                translator,
                                 &retry_sources,
                                 Some("переведи, это не бренд"),
+                                false,
+                                tx,
                             );
                             for (idx, &position) in untranslated_positions.iter().enumerate() {
                                 match &second[idx] {
@@ -958,7 +993,7 @@ fn run_job_inner(
                                 .collect();
                             retry_requests += 1;
                             begin_phase(tx, &mut progress, Phase::Recover);
-                            let second = request_many(&translator, &retry_sources, None);
+                            let second = request_many(translator, &retry_sources, None, false, tx);
                             for (idx, &position) in other_missed.iter().enumerate() {
                                 match &second[idx] {
                                     Ok(value) => {
@@ -998,8 +1033,13 @@ fn run_job_inner(
                                 }
                                 let source = queue[batch[position]].clone();
                                 retry_requests += 1;
-                                let one =
-                                    request_many(&translator, std::slice::from_ref(&source), None);
+                                let one = request_many(
+                                    translator,
+                                    std::slice::from_ref(&source),
+                                    None,
+                                    false,
+                                    tx,
+                                );
                                 if let Some(Ok(value)) = one.into_iter().next() {
                                     resolved[position] = Some(value);
                                     recovered += 1;
@@ -1037,6 +1077,7 @@ fn run_job_inner(
                                     Miss::Broken => broken += 1,
                                     Miss::Truncated => truncated += 1,
                                     Miss::Empty => empty += 1,
+                                    Miss::LineBreaks => broken += 1,
                                 }
                                 if let Some(locations) = source_locations.get(source) {
                                     for (namespace, key, mod_name) in locations {
@@ -1158,6 +1199,64 @@ fn run_job_inner(
         flush_library(library.as_mut(), &mut pending_library, tx);
     }
 
+    // 2b. Книги Patchouli: переводим выбранные страницы общим кэшем и копим
+    // файлы для добавления в тот же ресурспак.
+    let mut book_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut book_pages = 0usize;
+    let mut book_strings = 0usize;
+    if has_book_work {
+        cache.flush();
+        flush_library(library.as_mut(), &mut pending_library, tx);
+        let translator = translator
+            .as_ref()
+            .expect("переводчик создан, когда есть книги для перевода");
+        match crate::books::translate_selected(
+            mods,
+            settings,
+            translator,
+            &mut cache,
+            tx,
+            cancel,
+            &mut progress,
+        ) {
+            Ok(Some(result)) => {
+                book_pages = result.pages;
+                book_strings = result.strings;
+                book_files = result.files;
+                if book_pages > 0 {
+                    log_at(
+                        tx,
+                        LogLevel::Ok,
+                        format!(
+                            "Книги Patchouli: готово страниц {} · строк {}",
+                            book_pages, book_strings
+                        ),
+                    );
+                } else {
+                    log_at(
+                        tx,
+                        LogLevel::Warn,
+                        "Книги Patchouli: не удалось перевести ни одной страницы",
+                    );
+                }
+            }
+            Ok(None) => {
+                cache.flush();
+                flush_library(library.as_mut(), &mut pending_library, tx);
+                return Ok(None);
+            }
+            Err(err) => {
+                cache.flush();
+                log_at(
+                    tx,
+                    LogLevel::Error,
+                    format!("Ошибки при переводе книг Patchouli: {err:#}"),
+                );
+            }
+        }
+        let _ = progress.save();
+    }
+
     progress.phase = Phase::Build;
     progress.phase_started = Some(std::time::Instant::now());
     progress.phase_deadline = None;
@@ -1228,31 +1327,49 @@ fn run_job_inner(
         }
     }
 
+    let has_lang_out = !out.is_empty();
+    let lang_count: usize = out.values().map(|m| m.len()).sum();
+    if !has_lang_out && book_files.is_empty() {
+        anyhow::bail!("нечего записывать: нет ни одного перевода");
+    }
     let pack_path = if let Some(target) = settings.pack_path() {
-        let path =
-            update_resource_pack(&target, &out, crate::pack::format_for(settings.pack_format))?;
-        log_at(
-            tx,
-            LogLevel::Ok,
-            format!(
-                "Дописан в готовый ресурспак: {} · namespace: {} · строк: {}",
-                path.display(),
-                out.len(),
-                out.values().map(|m| m.len()).sum::<usize>()
-            ),
-        );
-        path
+        if has_lang_out {
+            let path =
+                update_resource_pack(&target, &out, crate::pack::format_for(settings.pack_format))?;
+            log_at(
+                tx,
+                LogLevel::Ok,
+                format!(
+                    "Дописан в готовый ресурспак: {} · namespace: {} · строк: {}",
+                    path.display(),
+                    out.len(),
+                    lang_count
+                ),
+            );
+            path
+        } else {
+            target
+        }
     } else {
         let target_path = out_dir.join(format!("{}.zip", pack_file_name(&pack_name)));
-        let path = write_resource_pack(
-            &out_dir,
-            &PackSpec {
-                name: &pack_name,
-                pack_format: settings.pack_format,
-                description: "Русификация модов (mcmod-ru)",
-                namespaces: &out,
-            },
-        )?;
+        let path = if has_lang_out {
+            write_resource_pack(
+                &out_dir,
+                &PackSpec {
+                    name: &pack_name,
+                    pack_format: settings.pack_format,
+                    description: "Русификация модов (mcmod-ru)",
+                    namespaces: &out,
+                },
+            )?
+        } else {
+            crate::pack::write_pack_skeleton(
+                &out_dir,
+                &pack_name,
+                settings.pack_format,
+                "Русификация модов (mcmod-ru)",
+            )?
+        };
         // Удаляем ресурспак прошлого запуска, если имя пака или папка вывода сменились.
         // Иначе старые zip с прошлыми названиями остаются в папке: пользователь переводит
         // ещё моды, ждёт обновления имени, а видит старый файл с прежним названием.
@@ -1273,14 +1390,34 @@ fn run_job_inner(
             }
         }
         settings.last_pack_path = Some(target_path);
+        if has_lang_out {
+            log_at(
+                tx,
+                LogLevel::Ok,
+                format!(
+                    "Ресурспак собран: {} · namespace: {} · строк: {}",
+                    path.display(),
+                    out.len(),
+                    lang_count
+                ),
+            );
+        }
+        path
+    };
+
+    // Страницы книг дописываются в тот же ресурспак после lang-файлов.
+    let pack_path = if book_files.is_empty() {
+        pack_path
+    } else {
+        let path = crate::pack::append_entries(&pack_path, &book_files)?;
         log_at(
             tx,
             LogLevel::Ok,
             format!(
-                "Ресурспак собран: {} · namespace: {} · строк: {}",
+                "Книги Patchouli добавлены в ресурспак: {} · страниц: {} · строк: {}",
                 path.display(),
-                out.len(),
-                out.values().map(|m| m.len()).sum::<usize>()
+                book_pages,
+                book_strings
             ),
         );
         path
@@ -1333,21 +1470,28 @@ fn run_job_inner(
         }
     }
 
-    let report_path = if report_entries.is_empty() {
+    let report_path = if report_entries.is_empty() && book_pages == 0 && book_strings == 0 {
         None
     } else {
+        let has_entries = !report_entries.is_empty();
         let path = pack_path.with_file_name(format!(
             "{}.translation-report.json",
             pack_path.file_stem().unwrap_or_default().to_string_lossy()
         ));
         let report = serde_json::json!({
             "pack": pack_path,
+            "book_pages": book_pages,
+            "book_strings": book_strings,
             "entries": report_entries,
         });
         match serde_json::to_string_pretty(&report) {
             Ok(text) => match std::fs::write(&path, text) {
                 Ok(()) => {
-                    log(tx, format!("Отчёт о пропусках: {}", path.display()));
+                    if has_entries {
+                        log(tx, format!("Отчёт о пропусках: {}", path.display()));
+                    } else {
+                        log(tx, format!("Отчёт: {}", path.display()));
+                    }
                     Some(path)
                 }
                 Err(err) => {
@@ -1401,6 +1545,8 @@ fn run_job_inner(
         broken,
         truncated,
         empty,
+        book_pages,
+        book_strings,
         report_path,
     }))
 }
@@ -1411,17 +1557,18 @@ pub fn open_cache(settings: &Settings) -> Cache {
     Cache::open(settings.model())
 }
 
-fn miss_label(reason: Miss) -> &'static str {
+pub(crate) fn miss_label(reason: Miss) -> &'static str {
     match reason {
         Miss::Absent => "нет в ответе",
         Miss::Broken => "битые маркеры",
         Miss::Truncated => "обрыв перевода",
         Miss::Empty => "пустой ответ",
         Miss::Untranslated => "осталось на исходном языке",
+        Miss::LineBreaks => "сбиты переводы строк",
     }
 }
 
-fn short(text: &str) -> String {
+pub(crate) fn short(text: &str) -> String {
     let short: String = text.chars().take(48).collect();
     if text.chars().count() > 48 {
         format!("{short}…")
@@ -1430,7 +1577,11 @@ fn short(text: &str) -> String {
     }
 }
 
-fn make_batches(queue: &[String], batch_size: usize, char_budget: usize) -> Vec<Vec<usize>> {
+pub(crate) fn make_batches(
+    queue: &[String],
+    batch_size: usize,
+    char_budget: usize,
+) -> Vec<Vec<usize>> {
     let mut batches = Vec::new();
     let mut current: Vec<usize> = Vec::new();
     let mut current_chars = 0usize;
@@ -1450,22 +1601,30 @@ fn make_batches(queue: &[String], batch_size: usize, char_budget: usize) -> Vec<
     batches
 }
 
-fn build_prompt(strings: &[String]) -> String {
+fn build_prompt(strings: &[String], book: bool) -> String {
     let mut map = serde_json::Map::new();
     for (index, text) in strings.iter().enumerate() {
         map.insert(index.to_string(), serde_json::Value::String(text.clone()));
     }
     let payload =
         serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".into());
-    format!(
+    let mut prompt = format!(
         "Переведи на русский значения этого JSON-объекта. Ключи — номера строк, их не трогай. \
          Это строки интерфейса модов Minecraft. Верни JSON-объект с теми же ключами и русскими значениями.\n\n{payload}"
-    )
+    );
+    if book {
+        prompt.push_str(
+            "\n\nЭто строки из книги Patchouli. Дополнительные правила:\n\
+             - Сохраняй маркеры [[0]], [[1]] и т.п. без изменений и не меняй их порядок.\n\
+             - Перевод не должен быть длиннее оригинала: слишком длинный текст страницы Patchouli обрезается.",
+        );
+    }
+    prompt
 }
 
 /// Почему строка не получила перевод.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Miss {
+pub(crate) enum Miss {
     /// Модель не вернула ключ.
     Absent,
     /// Перевод потерял или выдумал маркеры `[[n]]`.
@@ -1476,10 +1635,18 @@ enum Miss {
     Untranslated,
     /// Перевод оборван: хвостовой пробел, потерянные цифры, висячий предлог.
     Truncated,
+    /// В книге не совпало число переводов строк (`\n`).
+    LineBreaks,
 }
 
 /// Проверяет один ответ модели: маркеры, пустоту и качество перевода.
-fn judge(slot: Option<String>, source: &str, tokens: &[String]) -> Result<String, Miss> {
+/// Для книг (`book = true`) дополнительно требует совпадения числа `\n`.
+pub(crate) fn judge(
+    slot: Option<String>,
+    source: &str,
+    tokens: &[String],
+    book: bool,
+) -> Result<String, Miss> {
     let text = slot.ok_or(Miss::Absent)?;
     let restored = restore(&text, tokens).ok_or(Miss::Broken)?;
     // Цветовые коды `§x` не входят в маркеры: переносим их из исходника.
@@ -1489,6 +1656,9 @@ fn judge(slot: Option<String>, source: &str, tokens: &[String]) -> Result<String
     }
     if !tokens_balanced(source, &restored) {
         return Err(Miss::Broken);
+    }
+    if book && source.matches('\n').count() != restored.matches('\n').count() {
+        return Err(Miss::LineBreaks);
     }
     if !validate_translation(source, &restored) {
         return Err(Miss::Untranslated);
@@ -1502,26 +1672,67 @@ fn judge(slot: Option<String>, source: &str, tokens: &[String]) -> Result<String
 /// Переводит набор строк одним запросом. Возвращает результат для каждой строки.
 /// `hint` — дополнительная подсказка, добавляемая в начало промпта (например
 /// «переведи, это не бренд» для повторного Attempt строк, оставшихся на латинице).
-fn request_many(
+/// `book` включает правила и проверку переводов строк для книг Patchouli.
+/// Транзиентные сетевые ошибки повторяются здесь же, чтобы книги и дозапросы
+/// lang получали одинаковое поведение без копирования retry-логики.
+pub(crate) fn request_many(
     translator: &Translator,
     sources: &[String],
     hint: Option<&str>,
+    book: bool,
+    tx: &Sender<Event>,
 ) -> Vec<Result<String, Miss>> {
     let protected: Vec<(String, Vec<String>)> = sources.iter().map(|s| protect(s)).collect();
     let payload: Vec<String> = protected.iter().map(|p| p.0.clone()).collect();
     let prompt = match hint {
-        Some(h) => format!("{h}\n\n{}", build_prompt(&payload)),
-        None => build_prompt(&payload),
+        Some(h) => format!("{h}\n\n{}", build_prompt(&payload, book)),
+        None => build_prompt(&payload, book),
     };
     let schema = response_schema(payload.len());
-    let Ok(raw) = translator.complete(&prompt, Some(&schema)) else {
+    let mut raw = None;
+    let mut last_error: Option<String> = None;
+    for attempt in 0..=2u64 {
+        match translator.complete(&prompt, Some(&schema)) {
+            Ok(value) => {
+                raw = Some(value);
+                break;
+            }
+            Err(err) => {
+                let api = err.downcast_ref::<crate::providers::ApiError>();
+                // 401/404 и прочие 4xx повтором не лечатся, 429 — лечится.
+                let fatal = api.is_some_and(|e| (400..500).contains(&e.status) && e.status != 429);
+                if fatal || attempt == 2 {
+                    last_error = Some(format!("{err:#}"));
+                    break;
+                }
+                let delay = api
+                    .and_then(|e| e.retry_after)
+                    .unwrap_or(2u64 << attempt)
+                    .min(60);
+                log_at(
+                    tx,
+                    LogLevel::Warn,
+                    format!("Ошибка запроса перевода: {err:#} — повтор через {delay} с"),
+                );
+                std::thread::sleep(std::time::Duration::from_secs(delay));
+            }
+        }
+    }
+    let Some(raw) = raw else {
+        if let Some(err) = last_error {
+            log_at(
+                tx,
+                LogLevel::Warn,
+                format!("Запрос перевода не удался: {err}"),
+            );
+        }
         return vec![Err(Miss::Absent); sources.len()];
     };
     let parsed = parse_translations(&raw, &payload);
     parsed
         .into_iter()
         .enumerate()
-        .map(|(index, slot)| judge(slot, &sources[index], &protected[index].1))
+        .map(|(index, slot)| judge(slot, &sources[index], &protected[index].1, book))
         .collect()
 }
 
@@ -1576,7 +1787,8 @@ mod tests {
             judge(
                 Some("Время зарядки (2:00)".into()),
                 "§7Charging Time (2:00)",
-                &tokens
+                &tokens,
+                false
             ),
             Ok("§7Время зарядки (2:00)".to_string())
         );
@@ -1588,7 +1800,8 @@ mod tests {
             judge(
                 Some("Каждые [[0]] тактов эффект пытается сбросить яйцо или перо. 20 тактов = 1 секунда.".into()),
                 source,
-                &tokens
+                &tokens,
+                false
             ),
             Ok("Каждые тактов эффект пытается сбросить яйцо или перо. 20 тактов = 1 секунда.".to_string())
         );
@@ -1603,7 +1816,8 @@ mod tests {
             judge(
                 Some("25% шанс дополнительной порции из сковороды и кастрюли".into()),
                 source,
-                &tokens
+                &tokens,
+                false
             ),
             Ok("25% шанс дополнительной порции из сковороды и кастрюли".to_string())
         );
@@ -1611,8 +1825,42 @@ mod tests {
         let source = "Increase esoteric edge damage by 5 percent.";
         let (_, tokens) = protect(source);
         assert_eq!(
-            judge(Some("Увеличьте урон от ".into()), source, &tokens),
+            judge(Some("Увеличьте урон от ".into()), source, &tokens, false),
             Err(Miss::Truncated)
+        );
+    }
+
+    #[test]
+    fn judge_book_rejects_changed_line_breaks() {
+        let source = "First line.\nSecond line.";
+        let (_, tokens) = protect(source);
+        assert_eq!(
+            judge(
+                Some("Первая строка.\nВторая строка.".into()),
+                source,
+                &tokens,
+                true
+            ),
+            Ok("Первая строка.\nВторая строка.".to_string())
+        );
+        assert_eq!(
+            judge(
+                Some("Первая строка. Вторая строка.".into()),
+                source,
+                &tokens,
+                true
+            ),
+            Err(Miss::LineBreaks)
+        );
+        // В обычном lang-режиме переносы не требуются.
+        assert!(
+            judge(
+                Some("Первая строка. Вторая строка.".into()),
+                source,
+                &tokens,
+                false
+            )
+            .is_ok()
         );
     }
 

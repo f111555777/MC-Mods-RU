@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod books;
 mod game;
 mod lang;
 mod library;
@@ -51,7 +52,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some("--help") | Some("-h") => {
             println!(
-                "MC Mods RU\n\n  mcmod-ru                  запустить приложение\n  mcmod-ru --scan <папка> [--pack <zip>]   показать список модов\n  mcmod-ru --run <папка> [--limit N] [--pack <zip>] [--dry-run] [--instance <root>] [--enable-resourcepack]  перевести и собрать ресурспак\n  mcmod-ru --library-stats                         показать статистику библиотеки\n  mcmod-ru --library-export <файл.jsonl>            экспортировать библиотеку\n  mcmod-ru --library-import <файл.jsonl>            импортировать библиотеку\n"
+                "MC Mods RU\n\n  mcmod-ru                  запустить приложение\n  mcmod-ru --scan <папка> [--pack <zip>]   показать список модов и книг Patchouli\n  mcmod-ru --run <папка> [--limit N] [--pack <zip>] [--dry-run] [--instance <root>] [--enable-resourcepack]  перевести локализацию и книги Patchouli и собрать ресурспак\n  mcmod-ru --library-stats                         показать статистику библиотеки\n  mcmod-ru --library-export <файл.jsonl>            экспортировать библиотеку\n  mcmod-ru --library-import <файл.jsonl>            импортировать библиотеку\n"
             );
             return Ok(());
         }
@@ -146,6 +147,7 @@ fn cli_scan(dir: &str, pack: Option<&str>, instance: Option<&str>) -> anyhow::Re
     let mut scan_opts = scan::ScanOptions {
         reuse_existing: settings.reuse_existing,
         skip_non_latin: settings.skip_non_latin,
+        books: settings.books,
         pack_path: settings.pack_path(),
         cache: Some(translate::open_cache(&settings)),
         library: crate::library::open_read_for_settings(&settings),
@@ -155,18 +157,32 @@ fn cli_scan(dir: &str, pack: Option<&str>, instance: Option<&str>) -> anyhow::Re
     for m in &report.mods {
         let status = match &m.error {
             Some(err) => format!("ошибка: {err}"),
-            None if !m.has_langs() => "нет en_us".to_string(),
-            None => format!(
-                "{} строк, {} к переводу (библиотека: {}, кэш: {})",
-                m.strings, m.todo, m.library_strings, m.cache_strings
-            ),
+            None if !m.has_content() => "нет en_us/книг".to_string(),
+            None => {
+                let mut text = if m.has_langs() {
+                    format!(
+                        "{} строк, {} к переводу (библиотека: {}, кэш: {})",
+                        m.strings, m.todo, m.library_strings, m.cache_strings
+                    )
+                } else {
+                    "только книги".to_string()
+                };
+                if m.book_pages > 0 {
+                    text.push_str(&format!(
+                        " · книги: {} стр., {} строк (к переводу {} стр.)",
+                        m.book_pages, m.book_strings, m.book_todo
+                    ));
+                }
+                text
+            }
         };
         println!("{:<45} {:<28} {}", m.file_name, m.mod_id, status);
     }
     println!(
-        "\nвсего .jar: {} · с локализацией: {} · без локализации: {}",
+        "\nвсего .jar: {} · с локализацией: {} · с книгами: {} · без локализации: {}",
         report.mods.len(),
         report.mods.iter().filter(|m| m.has_langs()).count(),
+        report.mods.iter().filter(|m| m.book_pages > 0).count(),
         report.jars_without_lang
     );
     Ok(())
@@ -218,14 +234,24 @@ fn cli_run(
     let mut scan_opts = scan::ScanOptions {
         reuse_existing: settings.reuse_existing,
         skip_non_latin: settings.skip_non_latin,
+        books: settings.books,
         pack_path: settings.pack_path(),
         cache: Some(translate::open_cache(&settings)),
         library: crate::library::open_read_for_settings(&settings),
         library_mode: settings.library_mode,
     };
     let report = scan::scan(&path, &mut scan_opts);
-    let mods: Vec<model::ModEntry> = report.mods.into_iter().filter(|m| m.has_langs()).collect();
-    println!("модов с локализацией: {}", mods.len());
+    let mods: Vec<model::ModEntry> = report
+        .mods
+        .into_iter()
+        .filter(|m| m.has_content())
+        .collect();
+    println!(
+        "модов с локализацией или книгами: {} (с локализацией: {}, с книгами: {})",
+        mods.len(),
+        mods.iter().filter(|m| m.has_langs()).count(),
+        mods.iter().filter(|m| m.book_pages > 0).count()
+    );
     for warning in &report.warnings {
         println!("предупреждение: {warning}");
     }
@@ -241,6 +267,14 @@ fn cli_run(
             })
             .sum();
         println!("dry-run: строк в языковых файлах: {todo}");
+        if settings.books {
+            let book_pages: usize = mods.iter().map(|m| m.book_pages).sum();
+            let book_strings: usize = mods.iter().map(|m| m.book_strings).sum();
+            let book_todo: usize = mods.iter().map(|m| m.book_todo).sum();
+            println!(
+                "dry-run: книг Patchouli: {book_pages} стр., {book_strings} строк (к переводу {book_todo} стр.)"
+            );
+        }
         let conflicts = model::source_conflicts(&mods);
         println!(
             "dry-run: конфликтов namespace/key с разными исходниками: {}",
@@ -282,6 +316,9 @@ fn cli_run(
                     o.truncated,
                     o.empty
                 );
+                if o.book_pages > 0 || o.book_strings > 0 {
+                    println!("книги: {} страниц, {} строк", o.book_pages, o.book_strings);
+                }
                 println!("ресурспак: {}", o.pack_path.display());
                 if let Some(report_path) = &o.report_path {
                     println!("отчёт о пропусках: {}", report_path.display());

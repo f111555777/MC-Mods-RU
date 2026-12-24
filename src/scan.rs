@@ -48,7 +48,7 @@ pub fn find_jars(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-pub fn scan(mods_dir: &Path, opts: &ScanOptions) -> ScanReport {
+pub fn scan(mods_dir: &Path, opts: &mut ScanOptions) -> ScanReport {
     let mut report = ScanReport::default();
     let jars = find_jars(mods_dir);
     if jars.is_empty() {
@@ -87,7 +87,7 @@ pub fn scan(mods_dir: &Path, opts: &ScanOptions) -> ScanReport {
 
 fn scan_jar(
     path: &Path,
-    opts: &ScanOptions,
+    opts: &mut ScanOptions,
     pack: &crate::packsource::PackTranslations,
 ) -> anyhow::Result<Option<ModEntry>> {
     let file = File::open(path)?;
@@ -233,7 +233,7 @@ fn scan_jar(
             }
             let library_hit = opts
                 .library
-                .as_ref()
+                .as_mut()
                 .and_then(|library| {
                     library.lookup_valid(
                         text,

@@ -140,17 +140,15 @@ fn cli_scan(dir: &str, pack: Option<&str>, instance: Option<&str>) -> anyhow::Re
         settings.existing_pack = true;
         settings.existing_pack_path = pack.to_string();
     }
-    let report = scan::scan(
-        &path,
-        &scan::ScanOptions {
-            reuse_existing: settings.reuse_existing,
-            skip_non_latin: settings.skip_non_latin,
-            pack_path: settings.pack_path(),
-            cache: Some(translate::open_cache(&settings)),
-            library: crate::library::open_read_for_settings(&settings),
-            library_mode: settings.library_mode,
-        },
-    );
+    let mut scan_opts = scan::ScanOptions {
+        reuse_existing: settings.reuse_existing,
+        skip_non_latin: settings.skip_non_latin,
+        pack_path: settings.pack_path(),
+        cache: Some(translate::open_cache(&settings)),
+        library: crate::library::open_read_for_settings(&settings),
+        library_mode: settings.library_mode,
+    };
+    let report = scan::scan(&path, &mut scan_opts);
     for m in &report.mods {
         let status = match &m.error {
             Some(err) => format!("ошибка: {err}"),
@@ -214,17 +212,15 @@ fn cli_run(
         }
     }
     settings.max_strings = limit;
-    let report = scan::scan(
-        &path,
-        &scan::ScanOptions {
-            reuse_existing: settings.reuse_existing,
-            skip_non_latin: settings.skip_non_latin,
-            pack_path: settings.pack_path(),
-            cache: Some(translate::open_cache(&settings)),
-            library: crate::library::open_read_for_settings(&settings),
-            library_mode: settings.library_mode,
-        },
-    );
+    let mut scan_opts = scan::ScanOptions {
+        reuse_existing: settings.reuse_existing,
+        skip_non_latin: settings.skip_non_latin,
+        pack_path: settings.pack_path(),
+        cache: Some(translate::open_cache(&settings)),
+        library: crate::library::open_read_for_settings(&settings),
+        library_mode: settings.library_mode,
+    };
+    let report = scan::scan(&path, &mut scan_opts);
     let mods: Vec<model::ModEntry> = report.mods.into_iter().filter(|m| m.has_langs()).collect();
     println!("модов с локализацией: {}", mods.len());
     for warning in &report.warnings {

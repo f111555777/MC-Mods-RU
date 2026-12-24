@@ -189,7 +189,7 @@ impl App {
         self.push_log(format!("Сканирую {}", dir.display()));
 
         let tx = self.tx.clone();
-        let opts = ScanOptions {
+        let mut opts = ScanOptions {
             reuse_existing: self.settings.reuse_existing,
             skip_non_latin: self.settings.skip_non_latin,
             pack_path: self.settings.pack_path(),
@@ -200,7 +200,7 @@ impl App {
         self.scan_generation = self.scan_generation.wrapping_add(1);
         let generation = self.scan_generation;
         std::thread::spawn(move || {
-            let report = crate::scan::scan(&dir, &opts);
+            let report = crate::scan::scan(&dir, &mut opts);
             let _ = tx.send(Event::ScanDoneGeneration(report, generation));
         });
     }

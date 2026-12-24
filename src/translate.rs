@@ -59,9 +59,21 @@ pub struct Outcome {
     pub report_path: Option<PathBuf>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct CacheMetadata {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    prompt_version: Option<String>,
+    #[serde(default)]
+    salt: Option<String>,
+}
+
 /// Кэш переводов: «модель + версия промпта + исходная строка» -> перевод.
 #[derive(Default, Serialize, Deserialize)]
 struct CacheFile {
+    #[serde(default)]
+    metadata: CacheMetadata,
     entries: HashMap<String, String>,
 }
 
@@ -75,11 +87,12 @@ pub struct Cache {
 impl Cache {
     pub fn open(model: &str) -> Self {
         let path = crate::settings::data_dir().join("translations.json");
-        let entries = std::fs::read(&path)
+        let salt = cache_salt(model);
+        let (entries, metadata_salt) = std::fs::read(&path)
             .ok()
             .filter(|bytes| bytes.len() <= 64 * 1024 * 1024)
             .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok())
-            .map(|c| c.entries)
+            .map(|c| (c.entries, c.metadata.salt))
             .unwrap_or_else(|| {
                 // Повреждённый или слишком большой кэш не считается пустым молча:
                 // сохраняем резервный файл для восстановления вручную.
@@ -87,13 +100,20 @@ impl Cache {
                     let backup = path.with_extension("json.bad");
                     let _ = std::fs::copy(&path, backup);
                 }
-                HashMap::new()
+                (HashMap::new(), None)
             });
+        // Если соль не совпадает с текущей моделью/промптом — старые ключи
+        // недействительны, очищаем кэш.
+        let entries = if metadata_salt.as_deref() == Some(salt.as_str()) {
+            entries
+        } else {
+            HashMap::new()
+        };
         Self {
             path,
             entries,
             dirty: false,
-            model_salt: cache_salt(model),
+            model_salt: salt,
         }
     }
 
@@ -132,6 +152,16 @@ impl Cache {
         self.entries.len()
     }
 
+    /// Удаляет мёртвые ключи — записи, исходники которых отсутствуют в `valid_sources`.
+    pub fn prune_dead_keys(&mut self, valid_sources: &[String]) {
+        let valid: std::collections::HashSet<String> =
+            valid_sources.iter().map(|s| self.key(s)).collect();
+        let before = self.entries.len();
+        self.entries.retain(|k, _| valid.contains(k));
+        if self.entries.len() != before {
+            self.dirty = true;
+        }
+    }
     pub fn flush(&mut self) {
         if !self.dirty {
             return;
@@ -142,6 +172,11 @@ impl Cache {
             }
         }
         let file = CacheFile {
+            metadata: CacheMetadata {
+                model: None,
+                prompt_version: Some(PROMPT_VERSION.to_string()),
+                salt: Some(self.model_salt.clone()),
+            },
             entries: self.entries.clone(),
         };
         let Ok(text) = serde_json::to_string(&file) else {
@@ -222,7 +257,7 @@ enum HitKind {
 }
 
 fn resolve_translation(
-    library: Option<&Library>,
+    library: Option<&mut Library>,
     cache: &Cache,
     source: &str,
     mod_id: Option<&str>,
@@ -246,7 +281,7 @@ fn resolve_translation(
 
 fn resolve_with_fresh(
     fresh: &HashMap<String, String>,
-    library: Option<&Library>,
+    library: Option<&mut Library>,
     cache: &Cache,
     source: &str,
     mod_id: Option<&str>,
@@ -515,6 +550,8 @@ fn run_job_inner(
                         }
                     }
                     let mut pack_harvested = 0usize;
+                    let mut pack_rejected = 0usize;
+                    let mut pack_inputs: Vec<library::ModInput> = Vec::new();
                     for (namespace, values) in &pack {
                         for (key, value) in values {
                             let Some(locations) =
@@ -529,43 +566,44 @@ fn run_job_inner(
                             if value.trim().is_empty() || value == source {
                                 continue;
                             }
-                            let pairs = [(
-                                key.clone(),
-                                source.clone(),
-                                value.clone(),
-                            )];
-                            match library.harvest_mod(
-                                mod_id,
-                                mod_name,
-                                namespace,
-                                &pairs,
-                                Origin::Pack,
-                            ) {
-                                Ok((written, _, rejected)) => {
-                                    pack_harvested += written;
-                                    if rejected > 0 {
-                                        log_at(
-                                            tx,
-                                            LogLevel::Warn,
-                                            format!(
-                                                "Harvest pack {}: отброшено {} записей",
-                                                namespace, rejected
-                                            ),
-                                        );
-                                    }
-                                }
-                                Err(err) => log_at(
-                                    tx,
-                                    LogLevel::Warn,
-                                    format!("Harvest pack {namespace} пропущен: {err:#}"),
-                                ),
+                            pack_inputs.push(library::ModInput {
+                                mod_id: mod_id.clone(),
+                                mod_name: mod_name.clone(),
+                                namespace: namespace.clone(),
+                                key: key.clone(),
+                                source: source.clone(),
+                                target: value.clone(),
+                                origin: Origin::Pack,
+                                model: None,
+                                prompt_version: None,
+                                glossary_hash: None,
+                            });
+                        }
+                    }
+                    if !pack_inputs.is_empty() {
+                        match library.put_mod_batch(&pack_inputs) {
+                            Ok((written, _, rejected)) => {
+                                pack_harvested = written;
+                                pack_rejected = rejected;
                             }
+                            Err(err) => log_at(
+                                tx,
+                                LogLevel::Warn,
+                                format!("Harvest pack пропущен: {err:#}"),
+                            ),
                         }
                     }
                     if pack_harvested > 0 {
                         log(
                             tx,
                             format!("Засевали библиотеку из пакета: {pack_harvested} строк"),
+                        );
+                    }
+                    if pack_rejected > 0 {
+                        log_at(
+                            tx,
+                            LogLevel::Warn,
+                            format!("Harvest pack: отброшено {} записей", pack_rejected),
                         );
                     }
                 }
@@ -627,7 +665,7 @@ fn run_job_inner(
                 continue;
             }
             match resolve_translation(
-                library.as_ref(),
+                library.as_mut(),
                 &cache,
                 src,
                 mod_id.as_deref(),
@@ -651,6 +689,15 @@ fn run_job_inner(
             }
         }
     }
+
+    // Вычищаем мёртвые ключи кэша: исходники, которых больше нет в прогоне.
+    let all_sources: Vec<String> = namespaces
+        .values()
+        .flat_map(|data| data.entries.keys().cloned())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    cache.prune_dead_keys(&all_sources);
 
     let mut total = queue.len();
     if let Some(limit) = settings.max_strings {
@@ -848,25 +895,76 @@ fn run_job_inner(
                             ),
                         );
 
-                        // Один запрос на все недостающие строки вместо N отдельных.
-                        let pending: Vec<usize> = resolved
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, slot)| slot.is_none())
-                            .map(|(position, _)| position)
+                        // Разделяем «осталось английским» от прочих промахов:
+                        // для них — один повтор с отдельной подсказкой, и если
+                        // снова латиница — записываем Origin::Retain (бренд/имя),
+                        // чтобы не гонять каждый запуск и не засорять отчёт.
+                        let untranslated_positions: Vec<usize> = (0..batch.len())
+                            .filter(|&p| resolved[p].is_none() && reasons[p] == Miss::Untranslated)
                             .collect();
-                        let retry_sources: Vec<String> =
-                            pending.iter().map(|i| queue[batch[*i]].clone()).collect();
-                        retry_requests += 1;
-                        begin_phase(tx, &mut progress, Phase::Recover);
-                        let second = request_many(&translator, &retry_sources);
-                        for (position, result) in pending.iter().copied().zip(second) {
-                            match result {
-                                Ok(value) => {
-                                    resolved[position] = Some(value);
-                                    recovered += 1;
+                        let other_missed: Vec<usize> = (0..batch.len())
+                            .filter(|&p| resolved[p].is_none() && reasons[p] != Miss::Untranslated)
+                            .collect();
+
+                        if !untranslated_positions.is_empty() {
+                            let retry_sources: Vec<String> = untranslated_positions
+                                .iter()
+                                .map(|&p| queue[batch[p]].clone())
+                                .collect();
+                            retry_requests += 1;
+                            begin_phase(tx, &mut progress, Phase::Recover);
+                            let second = request_many(
+                                &translator,
+                                &retry_sources,
+                                Some("переведи, это не бренд"),
+                            );
+                            for (idx, &position) in untranslated_positions.iter().enumerate() {
+                                match &second[idx] {
+                                    Ok(value) => {
+                                        resolved[position] = Some(value.clone());
+                                        recovered += 1;
+                                    }
+                                    Err(Miss::Untranslated) => {
+                                        // Ainda латиница после подсказки — фиксируем как Retain.
+                                        let source = &queue[batch[position]];
+                                        cache.put(source, source);
+                                        if let Some(lib) = library.as_mut() {
+                                            let _ = lib.put_global_batch(&[
+                                                library::GlobalInput {
+                                                    source: source.clone(),
+                                                    target: source.clone(),
+                                                    origin: Origin::Retain,
+                                                    model: Some(model.clone()),
+                                                    prompt_version: Some(PROMPT_VERSION.to_string()),
+                                                    glossary_hash: None,
+                                                },
+                                            ]);
+                                        }
+                                        resolved[position] = Some(source.clone());
+                                        recovered += 1;
+                                    }
+                                    Err(kind) => reasons[position] = *kind,
                                 }
-                                Err(kind) => reasons[position] = kind,
+                            }
+                        }
+
+                        // Один запрос на все остальные недостающие строки вместо N отдельных.
+                        if !other_missed.is_empty() {
+                            let retry_sources: Vec<String> = other_missed
+                                .iter()
+                                .map(|&p| queue[batch[p]].clone())
+                                .collect();
+                            retry_requests += 1;
+                            begin_phase(tx, &mut progress, Phase::Recover);
+                            let second = request_many(&translator, &retry_sources, None);
+                            for (idx, &position) in other_missed.iter().enumerate() {
+                                match &second[idx] {
+                                    Ok(value) => {
+                                        resolved[position] = Some(value.clone());
+                                        recovered += 1;
+                                    }
+                                    Err(kind) => reasons[position] = *kind,
+                                }
                             }
                         }
 
@@ -898,7 +996,8 @@ fn run_job_inner(
                                 }
                                 let source = queue[batch[position]].clone();
                                 retry_requests += 1;
-                                let one = request_many(&translator, std::slice::from_ref(&source));
+                                let one =
+                                    request_many(&translator, std::slice::from_ref(&source), None);
                                 if let Some(Ok(value)) = one.into_iter().next() {
                                     resolved[position] = Some(value);
                                     recovered += 1;
@@ -1096,7 +1195,7 @@ fn run_job_inner(
             } else {
                 resolve_with_fresh(
                     &fresh,
-                    library.as_ref(),
+                    library.as_mut(),
                     &cache,
                     src,
                     mod_id.as_deref(),
@@ -1267,6 +1366,10 @@ fn run_job_inner(
     };
 
     flush_library(library.as_mut(), &mut pending_library, tx);
+    // Сжимаем базу после массовых операций.
+    if let Some(library) = library.as_mut() {
+        let _ = library.vacuum();
+    }
     if let Some(library) = library.as_ref() {
         if let Ok(stats) = library.stats() {
             log(
@@ -1392,10 +1495,19 @@ fn judge(slot: Option<String>, source: &str, tokens: &[String]) -> Result<String
 }
 
 /// Переводит набор строк одним запросом. Возвращает результат для каждой строки.
-fn request_many(translator: &Translator, sources: &[String]) -> Vec<Result<String, Miss>> {
+/// `hint` — дополнительная подсказка, добавляемая в начало промпта (например
+/// «переведи, это не бренд» для повторного Attempt строк, оставшихся на латинице).
+fn request_many(
+    translator: &Translator,
+    sources: &[String],
+    hint: Option<&str>,
+) -> Vec<Result<String, Miss>> {
     let protected: Vec<(String, Vec<String>)> = sources.iter().map(|s| protect(s)).collect();
     let payload: Vec<String> = protected.iter().map(|p| p.0.clone()).collect();
-    let prompt = build_prompt(&payload);
+    let prompt = match hint {
+        Some(h) => format!("{h}\n\n{}", build_prompt(&payload)),
+        None => build_prompt(&payload),
+    };
     let schema = response_schema(payload.len());
     let Ok(raw) = translator.complete(&prompt, Some(&schema)) else {
         return vec![Err(Miss::Absent); sources.len()];
@@ -1498,6 +1610,14 @@ mod tests {
             judge(Some("Увеличьте урон от ".into()), source, &tokens),
             Err(Miss::Truncated)
         );
+    }
+
+    #[test]
+    fn prune_dead_keys_removes_orphans_and_keeps_valid() {
+        let mut cache = cache_with(&[("keep me", "оставь меня"), ("drop me", "убери меня")]);
+        cache.prune_dead_keys(&["keep me".to_string()]);
+        assert!(cache.get("keep me").is_some());
+        assert!(cache.get("drop me").is_none());
     }
 
     #[test]

@@ -163,6 +163,8 @@ pub struct ImportReport {
 struct Candidate {
     entry: Entry,
     exact_key: bool,
+    mod_id: Option<String>,
+    scope: Scope,
 }
 
 pub struct Library {
@@ -262,7 +264,7 @@ impl Library {
     /// Ищет перевод. `mod_id/namespace/key` позволяют выбрать mod-scoped запись;
     /// если они не заданы, ищется только global.
     pub fn lookup_valid(
-        &self,
+        &mut self,
         source: &str,
         mod_id: Option<&str>,
         namespace: Option<&str>,
@@ -278,6 +280,8 @@ impl Library {
                     candidates.push(Candidate {
                         entry,
                         exact_key: true,
+                        mod_id: Some(mod_id.to_string()),
+                        scope: Scope::Mod,
                     });
                 }
             }
@@ -285,6 +289,8 @@ impl Library {
                 candidates.push(Candidate {
                     entry,
                     exact_key: false,
+                    mod_id: Some(mod_id.to_string()),
+                    scope: Scope::Mod,
                 });
             }
         }
@@ -292,6 +298,8 @@ impl Library {
             candidates.push(Candidate {
                 entry,
                 exact_key: false,
+                mod_id: None,
+                scope: Scope::Global,
             });
         }
 
@@ -305,7 +313,35 @@ impl Library {
                 best = Some(candidate);
             }
         }
-        best.map(|candidate| candidate.entry)
+
+        if let Some(candidate) = best {
+            let entry = candidate.entry.clone();
+            let now = now_ts();
+            // Записываем попадание: инкрементируем use_count и обновляем last_used_at.
+            match candidate.scope {
+                Scope::Global => {
+                    let _ = self.conn.execute(
+                        "UPDATE global_entries \
+                         SET use_count = use_count + 1, last_used_at = ?1 \
+                         WHERE source_hash = ?2 AND source_lang = ?3 AND target_lang = ?4",
+                        params![now, &hash, SOURCE_LANG, TARGET_LANG],
+                    );
+                }
+                Scope::Mod => {
+                    if let Some(ref mid) = candidate.mod_id {
+                        let _ = self.conn.execute(
+                            "UPDATE mod_entries \
+                             SET use_count = use_count + 1, last_used_at = ?1 \
+                             WHERE source_hash = ?2 AND mod_id = ?3 AND source_lang = ?4 AND target_lang = ?5",
+                            params![now, &hash, mid, SOURCE_LANG, TARGET_LANG],
+                        );
+                    }
+                }
+            }
+            Some(entry)
+        } else {
+            None
+        }
     }
 
     pub fn put_global_batch(&mut self, entries: &[GlobalInput]) -> Result<(usize, usize, usize)> {
@@ -340,7 +376,10 @@ impl Library {
                      prompt_version = excluded.prompt_version, \
                      glossary_hash = excluded.glossary_hash, \
                      updated_at = excluded.updated_at \
-                 WHERE excluded.trust_rank > global_entries.trust_rank",
+                 WHERE excluded.trust_rank > global_entries.trust_rank \
+                    OR (excluded.trust_rank = global_entries.trust_rank \
+                        AND (excluded.model IS NOT global_entries.model \
+                             OR excluded.prompt_version IS NOT global_entries.prompt_version))",
                 params![
                     hash,
                     SOURCE_LANG,
@@ -401,7 +440,10 @@ impl Library {
                      prompt_version = excluded.prompt_version, \
                      glossary_hash = excluded.glossary_hash, \
                      updated_at = excluded.updated_at \
-                 WHERE excluded.trust_rank > mod_entries.trust_rank",
+                 WHERE excluded.trust_rank > mod_entries.trust_rank \
+                    OR (excluded.trust_rank = mod_entries.trust_rank \
+                        AND (excluded.model IS NOT mod_entries.model \
+                             OR excluded.prompt_version IS NOT mod_entries.prompt_version))",
                 params![
                     hash,
                     SOURCE_LANG,
@@ -655,6 +697,12 @@ impl Library {
         report.rejected += rejected;
         Ok(report)
     }
+
+    /// Сжимает базу (VACUUM) — убирает свободные страницы после массовых обновлений.
+    pub fn vacuum(&self) -> Result<()> {
+        self.conn.execute_batch("VACUUM")?;
+        Ok(())
+    }
 }
 
 pub fn default_path() -> PathBuf {
@@ -815,8 +863,6 @@ CREATE TABLE IF NOT EXISTS mod_entries (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_mod_unique
     ON mod_entries(mod_id, namespace, item_key, source_lang, target_lang, source_hash);
-CREATE INDEX IF NOT EXISTS idx_mod_exact
-    ON mod_entries(mod_id, namespace, item_key, source_hash);
 CREATE INDEX IF NOT EXISTS idx_mod_source
     ON mod_entries(mod_id, source_hash);
 "#;
@@ -1220,6 +1266,100 @@ mod tests {
                 .unwrap()
                 .target_text,
             "Привет"
+        );
+    }
+
+    #[test]
+    fn model_change_replaces_equal_rank_entry() {
+        let mut temp = TempDb::new("model-change");
+        let lib = &mut temp.lib;
+
+        // Write with model-a / v1
+        assert_eq!(
+            lib.put_global_batch(&[GlobalInput {
+                source: "Hello".into(),
+                target: "Перевод первый".into(),
+                origin: Origin::Model,
+                model: Some("model-a".into()),
+                prompt_version: Some("v1".into()),
+                glossary_hash: None,
+            }])
+            .unwrap(),
+            (1, 0, 0)
+        );
+        let entry = lib
+            .lookup_valid("Hello", None, None, None, LibraryMode::Auto)
+            .unwrap();
+        assert_eq!(entry.target_text, "Перевод первый");
+
+        // Same source, same rank, but model-b / v2 — should replace
+        assert_eq!(
+            lib.put_global_batch(&[GlobalInput {
+                source: "Hello".into(),
+                target: "Перевод второй".into(),
+                origin: Origin::Model,
+                model: Some("model-b".into()),
+                prompt_version: Some("v2".into()),
+                glossary_hash: None,
+            }])
+            .unwrap(),
+            (1, 0, 0)
+        );
+        let entry = lib
+            .lookup_valid("Hello", None, None, None, LibraryMode::Auto)
+            .unwrap();
+        assert_eq!(entry.target_text, "Перевод второй");
+
+        // Same model/prompt again — should NOT replace (no change)
+        assert_eq!(
+            lib.put_global_batch(&[GlobalInput {
+                source: "Hello".into(),
+                target: "Перевод второй".into(),
+                origin: Origin::Model,
+                model: Some("model-b".into()),
+                prompt_version: Some("v2".into()),
+                glossary_hash: None,
+            }])
+            .unwrap(),
+            (0, 1, 0)
+        );
+        let entry = lib
+            .lookup_valid("Hello", None, None, None, LibraryMode::Auto)
+            .unwrap();
+        assert_eq!(entry.target_text, "Перевод второй");
+    }
+
+    #[test]
+    fn mod_entry_model_change_replaces_equal_rank() {
+        let mut temp = TempDb::new("mod-model-change");
+        let lib = &mut temp.lib;
+        let mod_input = |source: &str, target: &str, model: &str, pv: &str| ModInput {
+            mod_id: "mod.a".into(),
+            mod_name: "Mod A".into(),
+            namespace: "ns".into(),
+            key: "item.key".into(),
+            source: source.into(),
+            target: target.into(),
+            origin: Origin::Model,
+            model: Some(model.into()),
+            prompt_version: Some(pv.into()),
+            glossary_hash: None,
+        };
+        lib.put_mod_batch(&[mod_input("Hello", "Первый", "m1", "v1")])
+            .unwrap();
+        assert_eq!(
+            lib.lookup_valid("Hello", Some("mod.a"), Some("ns"), Some("item.key"), LibraryMode::Auto)
+                .unwrap()
+                .target_text,
+            "Первый"
+        );
+        lib.put_mod_batch(&[mod_input("Hello", "Второй", "m2", "v2")])
+            .unwrap();
+        assert_eq!(
+            lib.lookup_valid("Hello", Some("mod.a"), Some("ns"), Some("item.key"), LibraryMode::Auto)
+                .unwrap()
+                .target_text,
+            "Второй"
         );
     }
 

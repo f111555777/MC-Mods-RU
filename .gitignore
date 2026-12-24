@@ -1,3 +1,25 @@
+# Сборка Rust
 /target
 *.pdb
+
+# Временные файлы приложения и редакторов
+*.tmp
+*.bak
+*.bak-*
+*.log
+*.swp
+*~
+
+# Секреты и локальные окружения (не коммитить!)
+.env
+.env.*
+*.env.local
+
+# ОС и IDE
 .DS_Store
+Thumbs.db
+.idea/
+.vscode/
+node_modules/
+__pycache__/
+*.pyc

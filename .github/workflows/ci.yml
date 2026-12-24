@@ -40,7 +40,3 @@ jobs:
 
       - name: Tests
         run: cargo test --locked --all-targets
-
-      - name: Clippy (informational)
-        run: cargo clippy --locked --all-targets
-        continue-on-error: true

@@ -10,7 +10,7 @@ use egui_extras::{Column, TableBuilder};
 use crate::game;
 use crate::model::{
     LogLevel, LogLine, ModEntry, Phase, Progress, ScanReport, books_summary, format_duration,
-    lang_summary, suggested_pack_name,
+    lang_summary, quests_summary, suggested_pack_name,
 };
 use crate::scan::ScanOptions;
 use crate::settings::{LibraryMode, ProviderKind, Settings};
@@ -28,7 +28,12 @@ enum SortKey {
     Id,
     Strings,
     Todo,
+    /// Книги целиком (переведено/всего).
+    BooksDone,
+    /// Страницы книг.
     Books,
+    /// Квесты FTB Quests (переведено/всего ключей).
+    Quests,
     Status,
 }
 
@@ -194,6 +199,8 @@ impl App {
             reuse_existing: self.settings.reuse_existing,
             skip_non_latin: self.settings.skip_non_latin,
             books: self.settings.books,
+            quests: self.settings.quests,
+            quests_dir: self.settings.quests_dir(),
             pack_path: self.settings.pack_path(),
             cache: Some(crate::translate::open_cache(&self.settings)),
             library: crate::library::open_read_for_settings(&self.settings),
@@ -243,8 +250,10 @@ impl App {
             .cloned()
             .collect();
         if selected.is_empty() {
-            self.error =
-                Some("Не выбрано ни одного мода с локализацией или книгами Patchouli".into());
+            self.error = Some(
+                "Не выбрано ни одного мода с локализацией, книгами Patchouli или квестами FTB Quests"
+                    .into(),
+            );
             return;
         }
         self.error = None;
@@ -400,45 +409,68 @@ impl App {
                     .started
                     .map(|started| started.elapsed().as_secs_f64())
                     .unwrap_or(0.0);
-                let books_only =
-                    outcome.total == 0 && (outcome.book_pages > 0 || outcome.book_strings > 0);
-                let books_note = if outcome.book_pages > 0 || outcome.book_strings > 0 {
+                let has_books =
+                    outcome.book_pages > 0 || outcome.book_strings > 0 || outcome.book_misses > 0;
+                let has_quests =
+                    outcome.quest_keys > 0 || outcome.quest_strings > 0 || outcome.quest_misses > 0;
+                let books_only = outcome.total == 0 && has_books && !has_quests;
+                let quests_only = outcome.total == 0 && has_quests && !has_books;
+                let books_note = if has_books {
+                    let misses = if outcome.book_misses > 0 {
+                        format!(" · без перевода {} строк", outcome.book_misses)
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        " · книги: {} стр., {} {}",
+                        " · книги: {} стр., {} {}{misses}",
                         outcome.book_pages,
                         outcome.book_strings,
-                        plural_lines(outcome.book_strings)
+                        plural_lines(outcome.book_strings),
                     )
                 } else {
                     String::new()
                 };
+                let quests_note = if has_quests {
+                    let misses = if outcome.quest_misses > 0 {
+                        format!(" · без перевода {}", outcome.quest_misses)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        " · квесты: {} ключей, {} {}{misses}",
+                        outcome.quest_keys,
+                        outcome.quest_strings,
+                        plural_lines(outcome.quest_strings),
+                    )
+                } else {
+                    String::new()
+                };
+                let notes = format!("{books_note}{quests_note}");
                 let elapsed_part = if elapsed > 0.0 {
                     format!(" · {}", format_duration(elapsed))
                 } else {
                     String::new()
                 };
                 if books_only {
-                    self.push_log_entry(
-                        LogLevel::Ok,
-                        format!(
-                            "Готово: книги Patchouli — {} стр., {} {}{}",
-                            outcome.book_pages,
-                            outcome.book_strings,
-                            plural_lines(outcome.book_strings),
-                            elapsed_part
-                        ),
+                    let line = format!(
+                        "Готово: книги Patchouli — {} стр., {} {}{}",
+                        outcome.book_pages,
+                        outcome.book_strings,
+                        plural_lines(outcome.book_strings),
+                        elapsed_part
                     );
-                    self.push_toast(
-                        LogLevel::Ok,
-                        format!(
-                            "Готово: книги Patchouli — {} стр., {} {}{}",
-                            outcome.book_pages,
-                            outcome.book_strings,
-                            plural_lines(outcome.book_strings),
-                            elapsed_part
-                        ),
-                        Duration::from_secs(6),
+                    self.push_log_entry(LogLevel::Ok, line.clone());
+                    self.push_toast(LogLevel::Ok, line, Duration::from_secs(6));
+                } else if quests_only {
+                    let line = format!(
+                        "Готово: квесты FTB Quests — {} ключей, {} {}{}",
+                        outcome.quest_keys,
+                        outcome.quest_strings,
+                        plural_lines(outcome.quest_strings),
+                        elapsed_part
                     );
+                    self.push_log_entry(LogLevel::Ok, line.clone());
+                    self.push_toast(LogLevel::Ok, line, Duration::from_secs(6));
                 } else {
                     self.push_log_entry(
                         LogLevel::Ok,
@@ -455,7 +487,7 @@ impl App {
                             outcome.broken,
                             outcome.truncated,
                             outcome.empty,
-                            books_note
+                            notes
                         ),
                     );
                     let lost = outcome.untranslated
@@ -470,12 +502,12 @@ impl App {
                             outcome.total,
                             format_duration(elapsed),
                             lost,
-                            books_note
+                            notes
                         )
                     } else {
                         format!(
                             "Готово: переведено {} из {} · без перевода {}{}",
-                            outcome.translated, outcome.total, lost, books_note
+                            outcome.translated, outcome.total, lost, notes
                         )
                     };
                     self.push_toast(LogLevel::Ok, text, Duration::from_secs(6));
@@ -534,9 +566,10 @@ impl App {
         self.scanning = false;
         self.jars_without_lang = report.jars_without_lang;
         self.warnings = report.warnings.clone();
-        let total = report.mods.len();
+        let total = report.mods.iter().filter(|m| !m.is_quests).count();
         let with_lang = report.mods.iter().filter(|m| m.has_langs()).count();
-        let with_books = report.mods.iter().filter(|m| m.book_pages > 0).count();
+        let with_books = report.mods.iter().filter(|m| m.book_total > 0).count();
+        let with_quests = report.mods.iter().filter(|m| m.is_quests).count();
         // Выбор модов переживает обновление списка: сравниваем по имени файла.
         let previous: std::collections::HashMap<String, bool> = self
             .mods
@@ -565,27 +598,68 @@ impl App {
             }
         }
         self.push_log(format!(
-            "Найдено модов: {total}, с локализацией: {with_lang}, с книгами: {with_books}, без en_us и книг: {}",
+            "Найдено модов: {total}, с локализацией: {with_lang}, с книгами: {with_books}, с квестами: {with_quests}, без en_us, книг и квестов: {}",
             self.jars_without_lang
         ));
         for warning in self.warnings.clone() {
             self.push_log_level(LogLevel::Warn, warning);
         }
         let (_, _, todo) = lang_summary(&self.mods, true);
-        let (book_pages, book_strings, book_todo) = books_summary(&self.mods, true);
-        if book_pages > 0 {
-            self.push_log(format!(
-                "Книги Patchouli: {book_pages} стр., {book_strings} строк (к переводу {book_todo} стр.)"
-            ));
+        let books = books_summary(&self.mods, true);
+        if books.books > 0 {
+            let mut line = format!(
+                "Книги Patchouli: переведено {}/{} (осталось {}) · страниц {}/{}, строк {} · к переводу {} стр.",
+                books.books_done,
+                books.books,
+                books.books_todo(),
+                books.pages_done,
+                books.pages,
+                books.strings,
+                books.pages_todo
+            );
+            if books.pages_write > 0 {
+                line.push_str(&format!(
+                    " · записать в ресурспак {} стр.",
+                    books.pages_write
+                ));
+            }
+            self.push_log(line);
         }
-        let toast_text = if book_pages > 0 {
+        let quests = quests_summary(&self.mods, true);
+        if quests.keys > 0 {
+            let mut line = format!(
+                "Квесты FTB Quests: переведено {}/{} ключей (осталось {}) · строк {} · к переводу {}",
+                quests.keys_done,
+                quests.keys,
+                quests.keys.saturating_sub(quests.keys_done),
+                quests.strings,
+                quests.strings_todo
+            );
+            if quests.keys_write > 0 {
+                line.push_str(&format!(" · записать ключей {}", quests.keys_write));
+            }
+            self.push_log(line);
+        }
+        let quests_part = if quests.keys > 0 {
+            format!(" · квесты {}/{}", quests.keys_done, quests.keys)
+        } else {
+            String::new()
+        };
+        let toast_text = if books.books > 0 {
             format!(
-                "Список обновлён: {total} модов · к переводу {todo} {} · книг {book_pages} стр. ({book_todo} к переводу)",
-                plural_lines(todo)
+                "Список обновлён: {total} модов · к переводу {todo} {} · книги {}/{}{}{quests_part}",
+                plural_lines(todo),
+                books.books_done,
+                books.books,
+                if books.pages_todo > 0 {
+                    format!(" (к переводу {} стр.)", books.pages_todo)
+                } else {
+                    String::new()
+                }
             )
         } else {
             format!(
-                "Список обновлён: {total} модов · к переводу {todo} {}",
+                "Список обновлён: {total} модов · к переводу {todo} {}{quests_part}",
                 plural_lines(todo)
             )
         };
@@ -1033,9 +1107,17 @@ impl App {
                     let had_books = self.settings.books;
                     ui.checkbox(&mut self.settings.books, "Переводить книги Patchouli")
                         .on_hover_text(
-                            "Ищет страницы en_us в книгах Patchouli и кладёт переводы ru_ru в тот же ресурспак. Книги с готовым ru_ru и с use_resource_pack: false пропускаются.",
+                            "Ищет страницы en_us в книгах Patchouli и кладёт переводы ru_ru в тот же ресурспак. Учитывает готовые ru_ru в jar и в выбранном паке, кэш и lang-ключи (i18n-книги); шаблоны и книги с use_resource_pack: false пропускаются.",
                         );
                     if self.settings.books != had_books {
+                        self.start_scan();
+                    }
+                    let had_quests = self.settings.quests;
+                    ui.checkbox(&mut self.settings.quests, "Переводить квесты FTB Quests")
+                        .on_hover_text(
+                            "Ищет config/ftbquests/quests в корне сборки. Для 1.21+ пишет lang/ru_ru.snbt (и обновляет испорченные значения в split-файлах lang/ru_ru/); для 1.20.1 правит главы на месте с резервной копией .mcmod-ru.bak. Цветовые коды и маркеры ({image:...}, {@pagebreak}) сохраняются.",
+                        );
+                    if self.settings.quests != had_quests {
                         self.start_scan();
                     }
 
@@ -1239,15 +1321,35 @@ impl App {
                         let selected_mods = self
                             .mods
                             .iter()
-                            .filter(|m| m.selected && m.has_content() && m.error.is_none())
+                            .filter(|m| {
+                                m.selected && m.has_content() && m.error.is_none() && !m.is_quests
+                            })
                             .count();
-                        let (_, _, book_todo) = books_summary(&self.mods, true);
-                        let has_work = todo > 0 || book_todo > 0;
-                        let button_text = match (todo > 0, book_todo > 0) {
-                            (true, true) => format!("Перевести {todo} строк и {book_todo} стр. книг"),
-                            (true, false) => format!("Перевести {todo} строк"),
-                            (false, true) => format!("Перевести {book_todo} стр. книг"),
-                            (false, false) => "Перевести".to_string(),
+                        let books = books_summary(&self.mods, true);
+                        let quests = quests_summary(&self.mods, true);
+                        // Страницы из кэша переводить не нужно, но записать их в пак нужно.
+                        let book_write = books.pages_write;
+                        let has_work = todo > 0 || book_write > 0 || quests.has_work();
+                        let mut parts: Vec<String> = Vec::new();
+                        if todo > 0 {
+                            parts.push(format!("{todo} строк"));
+                        }
+                        if book_write > 0 {
+                            parts.push(format!("{book_write} стр. книг"));
+                        }
+                        if quests.strings_todo > 0 {
+                            parts.push(format!("{} квест. строк", quests.strings_todo));
+                        } else if quests.keys_write > 0 {
+                            parts.push(format!("{} кл. квестов", quests.keys_write));
+                        }
+                        let only_write =
+                            todo == 0 && books.pages_todo == 0 && quests.strings_todo == 0;
+                        let button_text = if parts.is_empty() {
+                            "Перевести".to_string()
+                        } else if only_write {
+                            format!("Записать {}", parts.join(" и "))
+                        } else {
+                            format!("Перевести {}", parts.join(" и "))
                         };
                         if ui
                             .add_enabled(
@@ -1265,16 +1367,40 @@ impl App {
                                 ))
                                 .weak(),
                             );
-                            let (book_pages, book_strings, book_todo) =
-                                books_summary(&self.mods, true);
-                            if book_pages > 0 {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Книги: {book_pages} страниц, {book_strings} строк · к переводу {book_todo} стр."
-                                    ))
-                                    .small()
-                                    .weak(),
+                            if books.books > 0 {
+                                let mut line = format!(
+                                    "Книги: {}/{} переведено",
+                                    books.books_done, books.books
                                 );
+                                if books.pages > 0 {
+                                    line.push_str(&format!(
+                                        " · страниц {}/{}, к переводу {} стр.",
+                                        books.pages_done, books.pages, books.pages_todo
+                                    ));
+                                    if books.pages_write > 0 {
+                                        line.push_str(&format!(
+                                            " · записать в пак {} стр.",
+                                            books.pages_write
+                                        ));
+                                    }
+                                }
+                                ui.label(RichText::new(line).small().weak());
+                            }
+                            if quests.keys > 0 {
+                                let mut line = format!(
+                                    "Квесты: {}/{} ключей переведено · строк {}, к переводу {}",
+                                    quests.keys_done,
+                                    quests.keys,
+                                    quests.strings,
+                                    quests.strings_todo
+                                );
+                                if quests.keys_write > 0 {
+                                    line.push_str(&format!(
+                                        " · записать ключей {}",
+                                        quests.keys_write
+                                    ));
+                                }
+                                ui.label(RichText::new(line).small().weak());
                             }
                         });
                     }
@@ -1343,6 +1469,19 @@ impl App {
                         ));
                     } else {
                         parts.push("Книги: читаю страницы…".into());
+                    }
+                }
+                Phase::Quests => {
+                    if p.batch_index > 0 {
+                        parts.push(format!(
+                            "Квесты FTB Quests: батч {}/{} · {} {}",
+                            p.batch_index,
+                            p.batch_total.max(p.batch_index),
+                            p.batch_size,
+                            plural_lines(p.batch_size)
+                        ));
+                    } else {
+                        parts.push("Квесты: читаю файлы…".into());
                     }
                 }
                 Phase::Build => parts.push("Сборка ресурспака…".into()),
@@ -1424,6 +1563,19 @@ impl App {
                         ))
                         .small()
                         .weak(),
+                    );
+                });
+            });
+            return;
+        }
+        if p.phase == Phase::Quests {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Квесты FTB Quests: перевод").small().weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("ключей {} из {}", p.done, p.total))
+                            .small()
+                            .weak(),
                     );
                 });
             });
@@ -1688,10 +1840,14 @@ impl App {
                     .clicked()
                 {
                     for m in &mut self.mods {
-                        m.selected = m.has_content() && (m.todo > 0 || m.book_todo > 0);
+                        m.selected = m.has_content()
+                            && (m.needs_work() || m.book_done < m.book_total);
                     }
                 }
-                ui.checkbox(&mut self.hide_without_lang, "Скрыть без локализации/книг");
+                ui.checkbox(
+                    &mut self.hide_without_lang,
+                    "Скрыть без локализации/книг/квестов",
+                );
                 if self.scanning {
                     ui.spinner();
                     ui.label("Сканирую…");
@@ -1736,18 +1892,20 @@ impl App {
             egui::ScrollArea::both()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let table_width = ui.available_width().max(620.0);
+                    let table_width = ui.available_width().max(720.0);
                     ui.set_min_width(table_width);
                     TableBuilder::new(ui)
                         .striped(true)
                         .resizable(true)
                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                         .column(Column::exact(26.0))
-                        .column(Column::initial(320.0).at_least(120.0).clip(true))
-                        .column(Column::initial(170.0).at_least(80.0).clip(true))
+                        .column(Column::initial(280.0).at_least(120.0).clip(true))
+                        .column(Column::initial(150.0).at_least(80.0).clip(true))
                         .column(Column::initial(70.0).at_least(50.0))
-                        .column(Column::initial(100.0).at_least(70.0))
-                        .column(Column::initial(80.0).at_least(60.0))
+                        .column(Column::initial(90.0).at_least(70.0))
+                        .column(Column::initial(84.0).at_least(64.0))
+                        .column(Column::initial(84.0).at_least(64.0))
+                        .column(Column::initial(84.0).at_least(64.0))
                         .column(Column::remainder().at_least(90.0).clip(true))
                         .header(22.0, |mut header| {
                             header.col(|ui| {
@@ -1793,7 +1951,25 @@ impl App {
                                 sortable_header(
                                     ui,
                                     "Книги",
+                                    SortKey::BooksDone,
+                                    &mut sort_key,
+                                    &mut sort_asc,
+                                );
+                            });
+                            header.col(|ui| {
+                                sortable_header(
+                                    ui,
+                                    "Стр. книг",
                                     SortKey::Books,
+                                    &mut sort_key,
+                                    &mut sort_asc,
+                                );
+                            });
+                            header.col(|ui| {
+                                sortable_header(
+                                    ui,
+                                    "Квесты",
+                                    SortKey::Quests,
                                     &mut sort_key,
                                     &mut sort_asc,
                                 );
@@ -1843,19 +2019,45 @@ impl App {
                                     );
                                 });
                                 row.col(|ui| {
-                                    ui.label(if m.has_langs() {
-                                        m.strings.to_string()
+                                    if m.is_quests {
+                                        ui.label(m.quest_strings.to_string())
+                                            .on_hover_text("Переводимых строк в квестах");
                                     } else {
-                                        "—".into()
-                                    });
+                                        ui.label(if m.has_langs() {
+                                            m.strings.to_string()
+                                        } else {
+                                            "—".into()
+                                        });
+                                    }
                                 });
                                 row.col(|ui| {
-                                    if !m.has_langs() {
+                                    if m.is_quests {
+                                        if m.quest_strings_todo == 0 {
+                                            if m.quest_keys_write > 0 {
+                                                ui.label("0").on_hover_text(
+                                                    "Строки переведены (или в кэше); осталось записать ключи — смотрите столбец «Квесты»",
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    RichText::new("переведён")
+                                                        .color(Color32::from_rgb(38, 145, 132)),
+                                                )
+                                                .on_hover_text(
+                                                    "Все строки квестов уже переведены",
+                                                );
+                                            }
+                                        } else {
+                                            ui.label(m.quest_strings_todo.to_string())
+                                                .on_hover_text(
+                                                    "Столько строк квестов ещё нужно перевести",
+                                                );
+                                        }
+                                    } else if !m.has_langs() {
                                         ui.label("—");
                                     } else if m.todo == 0 {
-                                        if m.book_todo > 0 {
+                                        if m.book_todo > 0 || m.books_todo() > 0 {
                                             ui.label("0").on_hover_text(
-                                                "Строки интерфейса переведены; остались страницы книг — смотрите столбец «Книги»",
+                                                "Строки интерфейса переведены; остались книги — смотрите столбцы «Книги» и «Стр. книг»",
                                             );
                                         } else {
                                             ui.label(
@@ -1869,6 +2071,33 @@ impl App {
                                     } else {
                                         ui.label(m.todo.to_string())
                                             .on_hover_text("Столько строк ещё нужно перевести");
+                                    }
+                                });
+                                row.col(|ui| {
+                                    if m.book_total == 0 {
+                                        ui.label("—");
+                                    } else {
+                                        let done = m.book_done;
+                                        let total = m.book_total;
+                                        let todo = m.books_todo();
+                                        let color = if todo == 0 {
+                                            Color32::from_rgb(38, 145, 132)
+                                        } else if done == 0 {
+                                            Color32::from_rgb(177, 124, 35)
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        };
+                                        let text = if todo == 0 {
+                                            format!("{done}/{total} ✓")
+                                        } else {
+                                            format!("{done}/{total}")
+                                        };
+                                        let hover = format!(
+                                            "Книг Patchouli: переведено {done} из {total} · осталось {todo} · страниц {}/{}",
+                                            m.book_pages_done, m.book_pages
+                                        );
+                                        ui.label(RichText::new(text).color(color))
+                                            .on_hover_text(hover);
                                     }
                                 });
                                 row.col(|ui| {
@@ -1890,18 +2119,62 @@ impl App {
                                             format!("{}/{}", m.book_pages - m.book_todo, m.book_pages)
                                         };
                                         ui.label(text).on_hover_text(format!(
-                                            "Страниц книг: {} · строк: {} · к переводу: {}",
-                                            m.book_pages, m.book_strings, m.book_todo
+                                            "Страниц книг: {} · готово {} · строк: {} · к переводу: {} · записать в пак: {}",
+                                            m.book_pages,
+                                            m.book_pages_done,
+                                            m.book_strings,
+                                            m.book_todo,
+                                            m.book_pages_write
                                         ));
+                                    }
+                                });
+                                row.col(|ui| {
+                                    if !m.is_quests || m.quest_keys == 0 {
+                                        ui.label("—");
+                                    } else {
+                                        let done = m.quest_keys_done;
+                                        let total = m.quest_keys;
+                                        let todo = total.saturating_sub(done);
+                                        let color = if !m.has_quest_work() {
+                                            Color32::from_rgb(38, 145, 132)
+                                        } else if done == 0 {
+                                            Color32::from_rgb(177, 124, 35)
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        };
+                                        let text = if !m.has_quest_work() {
+                                            format!("{done}/{total} ✓")
+                                        } else {
+                                            format!("{done}/{total}")
+                                        };
+                                        let mode = if m.quest_legacy {
+                                            "1.20.1, главы на месте"
+                                        } else {
+                                            "1.21+, lang/ru_ru.snbt"
+                                        };
+                                        let hover = format!(
+                                            "Квесты FTB Quests ({mode}): ключей переведено {done} из {total} · осталось {todo} · строк {} · к переводу {} · записать ключей {}",
+                                            m.quest_strings, m.quest_strings_todo, m.quest_keys_write
+                                        );
+                                        ui.label(RichText::new(text).color(color))
+                                            .on_hover_text(hover);
                                     }
                                 });
                                 row.col(|ui| {
                                     let color = if m.error.is_some() {
                                         Color32::from_rgb(190, 72, 72)
-                                    } else if m.has_content() && m.todo == 0 && m.book_todo == 0 {
+                                    } else if m.has_content()
+                                        && m.todo == 0
+                                        && m.book_done == m.book_total
+                                        && m.book_pages_write == 0
+                                        && !m.has_quest_work()
+                                    {
                                         Color32::from_rgb(38, 145, 132)
                                     } else if (m.has_langs() && m.todo == m.strings)
-                                        || (!m.has_langs() && m.book_pages > 0)
+                                        || (!m.has_langs()
+                                            && (m.book_total > 0
+                                                || m.book_pages > 0
+                                                || (m.is_quests && m.quest_keys_done == 0)))
                                     {
                                         Color32::from_rgb(177, 124, 35)
                                     } else {
@@ -1957,9 +2230,18 @@ fn compare_mods(a: &ModEntry, b: &ModEntry, key: SortKey) -> std::cmp::Ordering 
     let primary = match key {
         SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
         SortKey::Id => a.mod_id.to_lowercase().cmp(&b.mod_id.to_lowercase()),
-        SortKey::Strings => a.strings.cmp(&b.strings),
-        SortKey::Todo => a.todo.cmp(&b.todo),
+        SortKey::Strings => a.display_strings().cmp(&b.display_strings()),
+        SortKey::Todo => a.display_todo().cmp(&b.display_todo()),
+        SortKey::BooksDone => a
+            .books_todo()
+            .cmp(&b.books_todo())
+            .then(a.book_total.cmp(&b.book_total)),
         SortKey::Books => a.book_pages.cmp(&b.book_pages),
+        SortKey::Quests => a
+            .quest_keys
+            .saturating_sub(a.quest_keys_done)
+            .cmp(&b.quest_keys.saturating_sub(b.quest_keys_done))
+            .then(a.quest_keys.cmp(&b.quest_keys)),
         SortKey::Status => status_key(a)
             .to_lowercase()
             .cmp(&status_key(b).to_lowercase()),
@@ -1971,7 +2253,23 @@ fn status_key(m: &ModEntry) -> String {
     if let Some(err) = &m.error {
         format!("ошибка: {err}")
     } else if !m.has_content() {
-        "нет en_us/книг".to_string()
+        "нет en_us/книг/квестов".to_string()
+    } else if m.is_quests {
+        if m.quest_keys == 0 {
+            "квесты: нет текста".to_string()
+        } else if !m.has_quest_work() {
+            format!("квесты: {}/{} ✓", m.quest_keys_done, m.quest_keys)
+        } else if m.quest_strings_todo == 0 {
+            format!(
+                "квесты: {}/{} · записать {} кл.",
+                m.quest_keys_done, m.quest_keys, m.quest_keys_write
+            )
+        } else {
+            format!(
+                "квесты: {}/{} · к переводу {} стр.",
+                m.quest_keys_done, m.quest_keys, m.quest_strings_todo
+            )
+        }
     } else if m.version.is_empty() {
         String::new()
     } else {
@@ -2257,7 +2555,39 @@ fn local_hms() -> (u32, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{local_hms, plural_lines};
+    use super::{SortKey, compare_mods, local_hms, plural_lines};
+    use crate::model::ModEntry;
+
+    fn book_mod(name: &str, total: usize, done: usize) -> ModEntry {
+        let mut m = ModEntry::new(std::path::PathBuf::from(format!("{name}.jar")));
+        m.name = name.to_string();
+        m.book_total = total;
+        m.book_done = done;
+        m
+    }
+
+    #[test]
+    fn sort_by_books_done_puts_unfinished_first() {
+        let done = book_mod("Done", 2, 2);
+        let one_of_one = book_mod("One", 1, 0);
+        let one_of_five = book_mod("Five", 5, 4);
+        let half = book_mod("Half", 4, 2);
+
+        let mut mods = vec![
+            done.clone(),
+            half.clone(),
+            one_of_five.clone(),
+            one_of_one.clone(),
+        ];
+        mods.sort_by(|a, b| compare_mods(a, b, SortKey::BooksDone));
+        let names: Vec<&str> = mods.iter().map(|m| m.name.as_str()).collect();
+        // Меньше всего осталось у готовой книги; при равном остатке — где книг меньше.
+        assert_eq!(names, ["Done", "One", "Five", "Half"]);
+
+        mods.sort_by(|a, b| compare_mods(b, a, SortKey::BooksDone));
+        let names: Vec<&str> = mods.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Half", "Five", "One", "Done"]);
+    }
 
     #[test]
     fn plural_lines_forms() {

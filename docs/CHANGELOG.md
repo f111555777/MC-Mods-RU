@@ -3,6 +3,124 @@
 Хронология по датам и коммитам ветки `main`. Подробности по устройству —
 в [ARCHITECTURE.md](ARCHITECTURE.md), статус аудита — в [audit/README.md](audit/README.md).
 
+## 26.12.2026 — квесты FTB Quests (modern и legacy)
+
+- **Зачем**: в крупных сборках (ATM10, ATM9) основная часть текста — в `config/ftbquests/quests`,
+  а не в lang-файлах модов; без квестов перевод сборки остаётся дырявым.
+- **Новые модули**:
+  - `src/snbt.rs` — SNBT-парсер/сериализатор со спанами байтов (`Node.start`/`end`),
+    `quote`, `write_key`, `Node::as_text()`; 7 тестов (включая спаны для точечной замены,
+    комментарии без сдвига смещений, экранирование).
+  - `src/quests.rs` — `detect_mode` (`Modern` — `lang/en_us*`, `Legacy` — главы), `scan` →
+    `QuestCounts`, `make_entry` (синтетический `ModEntry`), `collect_sources`,
+    `translate_dir`/`translate_dir_with`, `QuestTranslation`, `QuestMissEntry`; 7 тестов.
+- **Modern (FTB Quests 1.21+, Lang Splitter)**: читает `lang/en_us.snbt` и `lang/en_us/**`
+  (ключи `<тип>.<HEX-ID>.<title|quest_subtitle|quest_desc|chapter_subtitle>`, значения —
+  строки и плоские списки); `effective_ru` учитывает приоритет split-файлов `lang/ru_ru/...`
+  над корнем; пишет консолидированный `lang/ru_ru.snbt` и исправляет испорченные значения в
+  существующих split-файлах, чтобы Lang Splitter не перекрыл перевод старым английским;
+  `.tmp` + rename, `<имя>.mcmod-ru.bak` перед первой правкой.
+- **Legacy (FTB Quests 1.20.1)**: точечная замена строковых литералов полей `title`,
+  `subtitle`, `description`, `chapter_subtitle`, `lock_message`, `hover` по спанам в
+  `chapters/`, `reward_tables/`, `chapter_groups.snbt`, `data.snbt`; поддеревья `item`,
+  `icon`, `tag`, `nbt`, `id` пропускаются; `<файл>.mcmod-ru.bak` — источник английских
+  оригиналов для повторного сканирования (счётчики остаются полными).
+- **Текст и промпт**: `text::token_re` защищает значения `{...}`, коды `&x` и литеральные
+  `\n`; добавлен `PromptKind::{Plain, Book, Quest}` (`build_prompt_kind`,
+  `request_many_ex`, `judge_kind`), квестовый промпт требует сохранять маркеры, цвета и
+  переносы строк; `quest_needs_translation` пропускает пустые строки, русские, `{...}` и
+  id/пути.
+- **Исправление `validate_translation`**: бренд-исключение (перевод = исходник) теперь только
+  для аббревиатур из одних заглавных букв в исходнике без токенов/цветовых кодов; раньше
+  `Hello &6traveler&r,` и `Find 3 apples` без перевода принимались как валидные. Старые
+  записи кэша/библиотеки с такими «переводами» будут переведены заново.
+- **Скан и настройки**: `ScanOptions { quests, quests_dir }`; синтетическая запись FTB Quests
+  добавляется даже без `.jar`; `Settings::quests` (по умолчанию `true`) и `quests_dir()`
+  (`<instance_root>/config/ftbquests/quests` или рядом с `mods_dir`).
+- **Пайплайн (`translate.rs`)**: секция 2c после книг, `prune_dead_keys` учитывает строки
+  квестов, `Outcome { quest_keys, quest_strings, quest_misses }`, отчёт
+  `translation-report.json` (`quest_keys`, `quest_strings`, `quest_misses`); при квестах без
+  lang/книг создаётся каркас пака; `quest_done` — только если записаны ключи или есть пропуски.
+- **UI/CLI (`app.rs`, `model.rs`, `main.rs`)**: чекбокс «Переводить квесты FTB Quests»,
+  колонка «Квесты» (`SortKey::Quests`), `display_strings()`/`display_todo()`, `Phase::Quests`
+  и отдельная полоса прогресса, сводка и кнопка запуска, фильтр «Скрыть без
+  локализации/книг/квестов», `quests_summary`; `--scan`/`--run`/`--dry-run` печатают сводку
+  квестов; обновлены тексты справки и счётчики.
+- **Проверка**: `cargo fmt --all`, `cargo test` — **111/111** (+18 к 93: `snbt` 7, `quests` 7,
+  `scan` +1, `settings` +1, `text` +1, `providers` +1), `cargo build` без предупреждений.
+  Изолированные прогоны на реальных фикстурах ATM10 (modern: 9057 ключей, 9924 строки) и
+  ATM9 (legacy: 648 полей, 809 строк) с mock-сервером: повторный скан — `0` к переводу,
+  бэкапы созданы, структура SNBT сохранена. Живой прогон с Qwen 35B и проверка в игре — впереди.
+  Подробности — [QUESTS_SPEC.md](QUESTS_SPEC.md).
+
+## 25.12.2026 — доработка книг Patchouli и колонка «Книги»
+
+- **Почему книги не переводились / не считались** (разбор на 8 книгах сборки и живом паке):
+  - сканировались только страницы **без** готового `ru_ru`, а `ru_ru` в jar и в выбранном паке
+    не учитывался как готовый (Apotheosis: 129 `ru_ru`-страниц в jar, BloodMagic: 210 в паке);
+  - `heading` не входил в белый список, а `#`-плейсхолдеры шаблонов (`#text`, `#heading`,
+    `#footer`, `#flavor`, `#recipe`, `#itemN`) и `en_us/templates/` считались страницами/строками;
+  - книги с текстом в lang-ключах (Ars Nouveau, Botania, Mystical Agriculture) не оценивались
+    по покрытию ключей;
+  - строки, не прошедшие `judge`, больше не повторялись по одной и не попадали в отчёт.
+- **Скан (`scan.rs`, `books.rs`, `packsource.rs`)**:
+  - `packsource::load_book_pages` читает `assets/<ns>/patchouli_books/<book>/ru_ru/**/*.json`
+    из выбранного пака (без `templates/`); ошибка чтения — предупреждение, не срыв скана;
+  - `scan_jar` после lang-цикла собирает `BookLangMap` (`existing`, `!needs_translation`,
+    библиотека, кэш) и вызывает `books::scan` с `ScanContext { pack_books, cache, lang }`;
+  - `BookCounts` считает **все** включённые книги и страницы с литералами: `books`, `books_done`,
+    `pages`, `pages_done`, `pages_todo`, `pages_write`, `strings`, `strings_todo`
+    → `ModEntry.book_total/book_done/book_pages/book_pages_done/book_todo/book_pages_write/book_strings/book_strings_todo`;
+  - `templates/` и книги с `"use_resource_pack": false` исключаются; `book_done` требует ещё
+    отсутствия непокрытых lang-ключей (`keys_todo`) и битых JSON.
+- **Белый список и строки**: добавлен `heading`; пропускаются `#`-плейсхолдеры без пробелов;
+  `#Level` в `text.rs` (цветовой токен) не затронут; `book_needs_translation` проверяет
+  кириллицу вне токенов `$(...)`.
+- **Перевод (`books.rs`)**:
+  - `translate_with` принимает `FnMut(&[String], Option<&str>) -> Vec<Result<String, Miss>>`;
+    `BookTranslation { files, pages, strings, misses }` — `pages`/`strings` считают только
+    реально изменённые/записанные страницы и строки;
+  - строки, уже взятые из jar/пака/кэша, в запрос не идут; частично переведённая страница
+    дополняется (из jar-`ru_ru`, пака, кэша, модели) и перезаписывается; страница в паке
+    перекрывает jar целиком, поэтому неполная пак-страница обновляется; полный jar-`ru_ru`
+    в пак не пишется, пока страницы там нет; страница, покрытая только кэшем, пишется в пак;
+  - `Err(Miss)` из батча повторяется по одной строке до `BOOK_RETRY_ATTEMPTS = 2` раз с
+    подсказкой `retry_hint` под причину (`Truncated`/`LineBreaks`/`Broken`/`Untranslated`/
+    `Absent`/`Empty`); батч целиком `Absent` в повторы не идёт;
+  - `BookMissEntry { mod_name, page, source, reason }` → `BookTranslation.misses`,
+    `Outcome.book_misses`, `book_misses` в `*.translation-report.json` и строки лога
+    «без перевода N».
+- **UI и CLI (`app.rs`, `model.rs`, `main.rs`, `translate.rs`)**:
+  - новая колонка **«Книги»** (`SortKey::BooksDone`): `done/total` книг, ✓ зелёным при
+    готовности, тултип «переведено X из Y · осталось Z · страниц …», сортировка по
+    `books_todo()`, затем по `book_total`;
+  - прежняя колонка страниц переименована в **«Стр. книг»** (`SortKey::Books`), тултип
+    «готово / к переводу / записать в пак»;
+  - `BooksSummary { books, books_done, pages, pages_done, pages_todo, pages_write, strings,
+    strings_todo }` + `books_summary`; `ModEntry::has_content/has_book_work/needs_work/books_todo`;
+  - футер: сводка «Книги: X/Y переведено · страниц A/B, к переводу C стр. · записать в пак D стр.»,
+    кнопка «Записать N стр. книг в ресурспак» при `pages_todo == 0 && pages_write > 0`,
+    `has_work = todo > 0 || pages_write > 0`;
+  - фильтр «Только непереведённые»: `needs_work() || book_done < book_total`; зелёный статус
+    только при `book_done == book_total && book_pages_write == 0`;
+  - `on_scan_done`: лог и тост с книгами (`переведено X/Y`, страницы); `--scan`, `--run`,
+    `--dry-run` печатают книги/страницы/запись в пак.
+- **Тесты**: +11 (итого **93/93**): `heading_is_translated_and_template_placeholders_are_skipped`,
+  `page_paths_are_validated_and_templates_are_skipped`,
+  `extract_page_translations_rejects_broken_values`, `i18n_book_done_uses_lang_key_coverage`,
+  `i18n_book_done_is_counted_through_full_scan`,
+  `failed_strings_are_retried_individually_with_hint`,
+  `unrecoverable_book_string_is_reported_in_misses`,
+  `partially_translated_jar_page_is_completed_in_pack`, `cache_hit_skips_model_call`,
+  `pack_pages_are_counted_and_merged_with_model`,
+  `reads_book_pages_from_pack_and_skips_templates`,
+  `books_summary_and_work_flags_count_selected_only`,
+  `sort_by_books_done_puts_unfinished_first`; обновлены ожидания `fake_jar_is_scanned_and_packed`.
+- **Проверка**: `cargo fmt --all -- --check`, `cargo test` (93/93), `cargo build --release`;
+  изолированный прогон (`MCMOD_RU_HOME` на временной папке, копия живого пака) `--scan` и
+  `--dry-run` — живой пак не изменялся. Живой перевод с моделью не выполнялся: локальный
+  `llama-server` на 127.0.0.1:8080 в сессии был недоступен.
+
 ## 24.12.2026 — книги Patchouli
 
 - **Новый модуль `src/books.rs`**: минимальный путь перевода книг Patchouli по

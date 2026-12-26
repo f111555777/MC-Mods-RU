@@ -58,6 +58,14 @@ pub struct Outcome {
     pub empty: usize,
     pub book_pages: usize,
     pub book_strings: usize,
+    /// Строк книг, которые не удалось перевести даже повтором.
+    pub book_misses: usize,
+    /// Ключей/полей квестов FTB Quests записано или обновлено.
+    pub quest_keys: usize,
+    /// Строк квестов записано.
+    pub quest_strings: usize,
+    /// Строк/полей квестов, которые не удалось перевести.
+    pub quest_misses: usize,
     pub report_path: Option<PathBuf>,
 }
 
@@ -389,7 +397,14 @@ fn run_job_inner(
     let has_book_work = settings.books
         && mods
             .iter()
-            .any(|m| m.selected && m.error.is_none() && m.book_pages > 0);
+            .any(|m| m.selected && m.error.is_none() && m.has_book_work());
+    let quests_dir = settings.quests.then(|| {
+        mods.iter()
+            .find(|m| m.is_quests && m.selected && m.error.is_none() && m.has_quest_work())
+            .map(|m| m.source_path.clone())
+    });
+    let quests_dir = quests_dir.flatten();
+    let has_quest_work = quests_dir.is_some();
     let mut namespaces: BTreeMap<String, NamespaceData> = BTreeMap::new();
     for m in mods {
         if !m.selected || m.error.is_some() {
@@ -410,8 +425,10 @@ fn run_job_inner(
             }
         }
     }
-    if namespaces.is_empty() && !has_book_work {
-        anyhow::bail!("не выбрано ни одного мода с локализацией или книгами Patchouli");
+    if namespaces.is_empty() && !has_book_work && !has_quest_work {
+        anyhow::bail!(
+            "не выбрано ни одного мода с локализацией, книгами Patchouli или квестами FTB Quests"
+        );
     }
 
     // 2. Что нужно перевести.
@@ -727,6 +744,9 @@ fn run_job_inner(
     if has_book_work {
         all_sources.extend(crate::books::collect_sources(mods));
     }
+    if let Some(dir) = &quests_dir {
+        all_sources.extend(crate::quests::collect_sources(dir));
+    }
     cache.prune_dead_keys(&all_sources);
 
     let mut total = queue.len();
@@ -791,7 +811,7 @@ fn run_job_inner(
     };
     let _ = tx.send(Event::Progress(progress.clone()));
 
-    let translator = if total > 0 || has_book_work {
+    let translator = if total > 0 || has_book_work || has_quest_work {
         let translator = Translator::new(settings);
         log_at(
             tx,
@@ -1204,14 +1224,32 @@ fn run_job_inner(
     let mut book_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut book_pages = 0usize;
     let mut book_strings = 0usize;
+    let mut book_misses: Vec<crate::books::BookMissEntry> = Vec::new();
     if has_book_work {
         cache.flush();
         flush_library(library.as_mut(), &mut pending_library, tx);
         let translator = translator
             .as_ref()
             .expect("переводчик создан, когда есть книги для перевода");
+        // Готовые ru_ru-страницы выбранного ресурспака: их не переводим заново,
+        // неполные — дополняем и перезаписываем.
+        let pack_books = match settings.pack_path() {
+            Some(path) => match crate::packsource::load_book_pages(&path) {
+                Ok(pages) => pages,
+                Err(err) => {
+                    log_at(
+                        tx,
+                        LogLevel::Warn,
+                        format!("Страницы книг из ресурспака не прочитаны: {err:#}"),
+                    );
+                    Default::default()
+                }
+            },
+            None => Default::default(),
+        };
         match crate::books::translate_selected(
             mods,
+            &pack_books,
             settings,
             translator,
             &mut cache,
@@ -1223,20 +1261,28 @@ fn run_job_inner(
                 book_pages = result.pages;
                 book_strings = result.strings;
                 book_files = result.files;
+                book_misses = result.misses;
+                let miss_note = if book_misses.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · без перевода {}", book_misses.len())
+                };
                 if book_pages > 0 {
                     log_at(
                         tx,
                         LogLevel::Ok,
                         format!(
-                            "Книги Patchouli: готово страниц {} · строк {}",
-                            book_pages, book_strings
+                            "Книги Patchouli: готово страниц {} · строк {}{}",
+                            book_pages, book_strings, miss_note
                         ),
                     );
                 } else {
                     log_at(
                         tx,
                         LogLevel::Warn,
-                        "Книги Patchouli: не удалось перевести ни одной страницы",
+                        format!(
+                            "Книги Patchouli: не удалось перевести ни одной страницы{miss_note}"
+                        ),
                     );
                 }
             }
@@ -1256,6 +1302,52 @@ fn run_job_inner(
         }
         let _ = progress.save();
     }
+
+    // 2c. Квесты FTB Quests: modern — пишем lang/ru_ru.snbt (и чиним испорченные
+    // split-файлы), legacy — правим главы на месте с резервными копиями.
+    let mut quest_result: Option<crate::quests::QuestTranslation> = None;
+    if let Some(quests_dir) = &quests_dir {
+        cache.flush();
+        flush_library(library.as_mut(), &mut pending_library, tx);
+        let translator = translator
+            .as_ref()
+            .expect("переводчик создан, когда есть квесты для перевода");
+        match crate::quests::translate_dir(
+            quests_dir,
+            settings,
+            translator,
+            &mut cache,
+            tx,
+            cancel,
+            &mut progress,
+        ) {
+            Ok(Some(result)) => quest_result = Some(result),
+            Ok(None) => {
+                cache.flush();
+                flush_library(library.as_mut(), &mut pending_library, tx);
+                return Ok(None);
+            }
+            Err(err) => {
+                cache.flush();
+                log_at(
+                    tx,
+                    LogLevel::Error,
+                    format!("Ошибки при переводе квестов FTB Quests: {err:#}"),
+                );
+            }
+        }
+        let _ = progress.save();
+    }
+    // Квесты считаются сделанными, только если есть что показать: записанные
+    // ключи или отчёт о пропусках (иначе при полностью готовых квестах не
+    // создаём пустой каркас ресурспака).
+    let quest_done = quest_result.as_ref().is_some_and(|q| {
+        q.mode != crate::quests::QuestMode::None && (q.keys > 0 || !q.misses.is_empty())
+    });
+    let quest_keys = quest_result.as_ref().map(|q| q.keys).unwrap_or(0);
+    let quest_strings = quest_result.as_ref().map(|q| q.strings).unwrap_or(0);
+    let quest_misses: Vec<crate::quests::QuestMissEntry> =
+        quest_result.map(|q| q.misses).unwrap_or_default();
 
     progress.phase = Phase::Build;
     progress.phase_started = Some(std::time::Instant::now());
@@ -1329,7 +1421,7 @@ fn run_job_inner(
 
     let has_lang_out = !out.is_empty();
     let lang_count: usize = out.values().map(|m| m.len()).sum();
-    if !has_lang_out && book_files.is_empty() {
+    if !has_lang_out && book_files.is_empty() && !quest_done {
         anyhow::bail!("нечего записывать: нет ни одного перевода");
     }
     let pack_path = if let Some(target) = settings.pack_path() {
@@ -1470,10 +1562,17 @@ fn run_job_inner(
         }
     }
 
-    let report_path = if report_entries.is_empty() && book_pages == 0 && book_strings == 0 {
+    let report_path = if report_entries.is_empty()
+        && book_misses.is_empty()
+        && book_pages == 0
+        && book_strings == 0
+        && quest_misses.is_empty()
+        && quest_strings == 0
+    {
         None
     } else {
-        let has_entries = !report_entries.is_empty();
+        let has_entries =
+            !report_entries.is_empty() || !book_misses.is_empty() || !quest_misses.is_empty();
         let path = pack_path.with_file_name(format!(
             "{}.translation-report.json",
             pack_path.file_stem().unwrap_or_default().to_string_lossy()
@@ -1483,6 +1582,10 @@ fn run_job_inner(
             "book_pages": book_pages,
             "book_strings": book_strings,
             "entries": report_entries,
+            "book_misses": book_misses,
+            "quest_keys": quest_keys,
+            "quest_strings": quest_strings,
+            "quest_misses": quest_misses,
         });
         match serde_json::to_string_pretty(&report) {
             Ok(text) => match std::fs::write(&path, text) {
@@ -1547,6 +1650,10 @@ fn run_job_inner(
         empty,
         book_pages,
         book_strings,
+        book_misses: book_misses.len(),
+        quest_keys,
+        quest_strings,
+        quest_misses: quest_misses.len(),
         report_path,
     }))
 }
@@ -1601,7 +1708,29 @@ pub(crate) fn make_batches(
     batches
 }
 
+/// Тип текста для промпта и проверки ответа.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptKind {
+    /// Обычные строки интерфейса.
+    Plain,
+    /// Страницы книг Patchouli: перевод не длиннее оригинала, число `\n` совпадает.
+    Book,
+    /// Строки квестов FTB Quests: маркеры, цветовые коды и переносы строк.
+    Quest,
+}
+
 fn build_prompt(strings: &[String], book: bool) -> String {
+    build_prompt_kind(
+        strings,
+        if book {
+            PromptKind::Book
+        } else {
+            PromptKind::Plain
+        },
+    )
+}
+
+fn build_prompt_kind(strings: &[String], kind: PromptKind) -> String {
     let mut map = serde_json::Map::new();
     for (index, text) in strings.iter().enumerate() {
         map.insert(index.to_string(), serde_json::Value::String(text.clone()));
@@ -1612,12 +1741,19 @@ fn build_prompt(strings: &[String], book: bool) -> String {
         "Переведи на русский значения этого JSON-объекта. Ключи — номера строк, их не трогай. \
          Это строки интерфейса модов Minecraft. Верни JSON-объект с теми же ключами и русскими значениями.\n\n{payload}"
     );
-    if book {
-        prompt.push_str(
+    match kind {
+        PromptKind::Plain => {}
+        PromptKind::Book => prompt.push_str(
             "\n\nЭто строки из книги Patchouli. Дополнительные правила:\n\
              - Сохраняй маркеры [[0]], [[1]] и т.п. без изменений и не меняй их порядок.\n\
              - Перевод не должен быть длиннее оригинала: слишком длинный текст страницы Patchouli обрезается.",
-        );
+        ),
+        PromptKind::Quest => prompt.push_str(
+            "\n\nЭто строки квестов FTB Quests. Дополнительные правила:\n\
+             - Сохраняй маркеры [[0]], [[1]] и т.п. без изменений и не меняй их порядок.\n\
+             - В маркерах спрятаны цветовые коды (&6, &l…), переносы строк и служебные вставки ({image:...}, {@pagebreak} и т.п.) — не переводи их и не добавляй новых.\n\
+             - Сохраняй число переносов строк; не переводи названия модов и имена собственные, если это бренды.",
+        ),
     }
     prompt
 }
@@ -1647,6 +1783,26 @@ pub(crate) fn judge(
     tokens: &[String],
     book: bool,
 ) -> Result<String, Miss> {
+    judge_kind(
+        slot,
+        source,
+        tokens,
+        if book {
+            PromptKind::Book
+        } else {
+            PromptKind::Plain
+        },
+    )
+}
+
+/// То же, что `judge`, с явным типом текста: книги и квесты требуют
+/// совпадения числа переводов строк.
+pub(crate) fn judge_kind(
+    slot: Option<String>,
+    source: &str,
+    tokens: &[String],
+    kind: PromptKind,
+) -> Result<String, Miss> {
     let text = slot.ok_or(Miss::Absent)?;
     let restored = restore(&text, tokens).ok_or(Miss::Broken)?;
     // Цветовые коды `§x` не входят в маркеры: переносим их из исходника.
@@ -1657,7 +1813,9 @@ pub(crate) fn judge(
     if !tokens_balanced(source, &restored) {
         return Err(Miss::Broken);
     }
-    if book && source.matches('\n').count() != restored.matches('\n').count() {
+    if matches!(kind, PromptKind::Book | PromptKind::Quest)
+        && source.matches('\n').count() != restored.matches('\n').count()
+    {
         return Err(Miss::LineBreaks);
     }
     if !validate_translation(source, &restored) {
@@ -1682,11 +1840,32 @@ pub(crate) fn request_many(
     book: bool,
     tx: &Sender<Event>,
 ) -> Vec<Result<String, Miss>> {
+    request_many_ex(
+        translator,
+        sources,
+        hint,
+        if book {
+            PromptKind::Book
+        } else {
+            PromptKind::Plain
+        },
+        tx,
+    )
+}
+
+/// Как `request_many`, но с явным типом текста (обычный, книга, квест).
+pub(crate) fn request_many_ex(
+    translator: &Translator,
+    sources: &[String],
+    hint: Option<&str>,
+    kind: PromptKind,
+    tx: &Sender<Event>,
+) -> Vec<Result<String, Miss>> {
     let protected: Vec<(String, Vec<String>)> = sources.iter().map(|s| protect(s)).collect();
     let payload: Vec<String> = protected.iter().map(|p| p.0.clone()).collect();
     let prompt = match hint {
-        Some(h) => format!("{h}\n\n{}", build_prompt(&payload, book)),
-        None => build_prompt(&payload, book),
+        Some(h) => format!("{h}\n\n{}", build_prompt_kind(&payload, kind)),
+        None => build_prompt_kind(&payload, kind),
     };
     let schema = response_schema(payload.len());
     let mut raw = None;
@@ -1732,7 +1911,7 @@ pub(crate) fn request_many(
     parsed
         .into_iter()
         .enumerate()
-        .map(|(index, slot)| judge(slot, &sources[index], &protected[index].1, book))
+        .map(|(index, slot)| judge_kind(slot, &sources[index], &protected[index].1, kind))
         .collect()
 }
 

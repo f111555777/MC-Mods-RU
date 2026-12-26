@@ -83,6 +83,9 @@ pub struct Settings {
     /// Переводить книги Patchouli (en_us → ru_ru в тот же ресурспак).
     #[serde(default = "default_true")]
     pub books: bool,
+    /// Переводить квесты FTB Quests из `config/ftbquests/quests`.
+    #[serde(default = "default_true")]
+    pub quests: bool,
 
     pub pack_name: String,
     /// Подставлять имя пака по выбранным модам (иначе берётся pack_name как есть).
@@ -141,6 +144,7 @@ impl Default for Settings {
             library_harvest: true,
             library_migrate_legacy: true,
             books: true,
+            quests: true,
             pack_name: "mody-ru (RU)".into(),
             auto_pack_name: true,
             last_pack_path: None,
@@ -202,6 +206,30 @@ impl Settings {
             return None;
         }
         Some(PathBuf::from(raw))
+    }
+
+    /// Папка квестов FTB Quests в корне сборки. Если `instance_root` задан,
+    /// смотрим только в него; иначе — рядом с папкой `mods` (её родитель).
+    pub fn quests_dir(&self) -> Option<PathBuf> {
+        let root = self.instance_root.trim();
+        if !root.is_empty() {
+            let dir = std::path::Path::new(root)
+                .join("config")
+                .join("ftbquests")
+                .join("quests");
+            return dir.is_dir().then_some(dir);
+        }
+        let mods = self.mods_dir.trim();
+        if mods.is_empty() {
+            return None;
+        }
+        let mods = std::path::Path::new(mods);
+        let dir = mods
+            .parent()?
+            .join("config")
+            .join("ftbquests")
+            .join("quests");
+        dir.is_dir().then_some(dir)
     }
 
     /// OpenAI требует HTTPS — иначе ключ уйдёт по открытому HTTP.
@@ -357,11 +385,18 @@ mod tests {
         let parsed = parse_config(json.as_bytes()).expect("старые поля не должны ломать конфиг");
         assert_eq!(parsed.pack_format, 34);
         assert!(parsed.books, "книги Patchouli включены по умолчанию");
+        assert!(parsed.quests, "квесты FTB Quests включены по умолчанию");
     }
 
     #[test]
     fn books_flag_is_read_from_config() {
         let parsed = parse_config(br#"{"books":false}"#).expect("конфиг должен читаться");
         assert!(!parsed.books);
+    }
+
+    #[test]
+    fn quests_flag_is_read_from_config() {
+        let parsed = parse_config(br#"{"quests":false}"#).expect("конфиг должен читаться");
+        assert!(!parsed.quests);
     }
 }

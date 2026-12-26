@@ -382,16 +382,20 @@ pub fn validate_translation(source: &str, translated: &str) -> bool {
     if out.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)) {
         return true;
     }
-    // Бренды/аббревиатуры (AE2, RF, PvP и т.п.) могут сохраняться как есть.
-    let source_is_brand = source.chars().any(|c| c.is_ascii_digit())
-        || (source
+    // Бренды/аббревиатуры (AE2, RF и т.п.) могут сохраняться как есть.
+    // Смотрим на исходник без цветовых кодов и токенов: иначе «&7Sword»
+    // или «Find 3 apples» считались бы брендом из-за цифры в коде/числе
+    // и непереведённая строка принималась бы за перевод.
+    let src = strip_tokens(source);
+    let src_visible = src.trim();
+    let source_is_brand = src_visible.chars().any(|c| c.is_ascii_alphabetic())
+        && src_visible
             .chars()
-            .all(|c| c.is_ascii_uppercase() || !c.is_alphabetic())
-            && source.chars().any(|c| c.is_ascii_alphabetic()));
-    if source_is_brand && source == translated {
+            .all(|c| c.is_ascii_uppercase() || !c.is_alphabetic());
+    if source_is_brand && src_visible == out.trim() {
         return true;
     }
-    !source.chars().any(|c| c.is_ascii_alphabetic())
+    !src_visible.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 /// Полная проверка перевода для кэша и библиотеки: токены, артефакты старой
@@ -447,6 +451,23 @@ mod tests {
     fn russian_source_is_never_rejected() {
         // Даже если модель вернула латынь, для русскоязычного оригинала не считаем это ошибкой.
         assert!(validate_translation("Алмазный слиток", "Diamond Ingot"));
+    }
+
+    #[test]
+    fn digits_and_color_codes_do_not_turn_english_into_a_brand() {
+        assert!(!validate_translation("Find 3 apples", "Find 3 apples"));
+        assert!(!validate_translation(
+            "Hello &6traveler&r,",
+            "Hello &6traveler&r,"
+        ));
+        // Бренд/аббревиатура без изменений — можно.
+        assert!(validate_translation("AE2", "AE2"));
+        assert!(validate_translation("&7RF&r", "&7RF&r"));
+        // А вот строка с цветом и словами — уже нет.
+        assert!(!validate_translation(
+            "&7Diamond Sword&r",
+            "&7Diamond Sword&r"
+        ));
     }
 
     #[test]

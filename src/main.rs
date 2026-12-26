@@ -9,8 +9,10 @@ mod model;
 mod pack;
 mod packsource;
 mod providers;
+mod quests;
 mod scan;
 mod settings;
+mod snbt;
 mod text;
 mod translate;
 
@@ -52,7 +54,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some("--help") | Some("-h") => {
             println!(
-                "MC Mods RU\n\n  mcmod-ru                  запустить приложение\n  mcmod-ru --scan <папка> [--pack <zip>]   показать список модов и книг Patchouli\n  mcmod-ru --run <папка> [--limit N] [--pack <zip>] [--dry-run] [--instance <root>] [--enable-resourcepack]  перевести локализацию и книги Patchouli и собрать ресурспак\n  mcmod-ru --library-stats                         показать статистику библиотеки\n  mcmod-ru --library-export <файл.jsonl>            экспортировать библиотеку\n  mcmod-ru --library-import <файл.jsonl>            импортировать библиотеку\n"
+                "MC Mods RU\n\n  mcmod-ru                  запустить приложение\n  mcmod-ru --scan <папка> [--pack <zip>] [--instance <root>]   показать список модов, книг Patchouli и квестов FTB Quests\n  mcmod-ru --run <папка> [--limit N] [--pack <zip>] [--dry-run] [--instance <root>] [--enable-resourcepack]  перевести локализацию, книги Patchouli и квесты FTB Quests и собрать ресурспак\n  mcmod-ru --library-stats                         показать статистику библиотеки\n  mcmod-ru --library-export <файл.jsonl>            экспортировать библиотеку\n  mcmod-ru --library-import <файл.jsonl>            импортировать библиотеку\n"
             );
             return Ok(());
         }
@@ -148,6 +150,8 @@ fn cli_scan(dir: &str, pack: Option<&str>, instance: Option<&str>) -> anyhow::Re
         reuse_existing: settings.reuse_existing,
         skip_non_latin: settings.skip_non_latin,
         books: settings.books,
+        quests: settings.quests,
+        quests_dir: settings.quests_dir(),
         pack_path: settings.pack_path(),
         cache: Some(translate::open_cache(&settings)),
         library: crate::library::open_read_for_settings(&settings),
@@ -157,7 +161,22 @@ fn cli_scan(dir: &str, pack: Option<&str>, instance: Option<&str>) -> anyhow::Re
     for m in &report.mods {
         let status = match &m.error {
             Some(err) => format!("ошибка: {err}"),
-            None if !m.has_content() => "нет en_us/книг".to_string(),
+            None if m.is_quests => {
+                let mode = if m.quest_legacy {
+                    "1.20.1, главы"
+                } else {
+                    "1.21+, lang"
+                };
+                format!(
+                    "квесты FTB Quests ({mode}): ключей {}/{} · строк {} (к переводу {}) · записать ключей {}",
+                    m.quest_keys_done,
+                    m.quest_keys,
+                    m.quest_strings,
+                    m.quest_strings_todo,
+                    m.quest_keys_write
+                )
+            }
+            None if !m.has_content() => "нет en_us/книг/квестов".to_string(),
             None => {
                 let mut text = if m.has_langs() {
                     format!(
@@ -167,10 +186,17 @@ fn cli_scan(dir: &str, pack: Option<&str>, instance: Option<&str>) -> anyhow::Re
                 } else {
                     "только книги".to_string()
                 };
-                if m.book_pages > 0 {
+                if m.book_total > 0 {
                     text.push_str(&format!(
-                        " · книги: {} стр., {} строк (к переводу {} стр.)",
-                        m.book_pages, m.book_strings, m.book_todo
+                        " · книги: {}/{}, страниц: {} (готово {}, к переводу {}), строк: {} (к переводу {}), записать в пак: {} стр.",
+                        m.book_done,
+                        m.book_total,
+                        m.book_pages,
+                        m.book_pages_done,
+                        m.book_todo,
+                        m.book_strings,
+                        m.book_strings_todo,
+                        m.book_pages_write
                     ));
                 }
                 text
@@ -179,10 +205,11 @@ fn cli_scan(dir: &str, pack: Option<&str>, instance: Option<&str>) -> anyhow::Re
         println!("{:<45} {:<28} {}", m.file_name, m.mod_id, status);
     }
     println!(
-        "\nвсего .jar: {} · с локализацией: {} · с книгами: {} · без локализации: {}",
-        report.mods.len(),
+        "\nвсего .jar: {} · с локализацией: {} · с книгами: {} · с квестами: {} · без локализации: {}",
+        report.mods.iter().filter(|m| !m.is_quests).count(),
         report.mods.iter().filter(|m| m.has_langs()).count(),
-        report.mods.iter().filter(|m| m.book_pages > 0).count(),
+        report.mods.iter().filter(|m| m.book_total > 0).count(),
+        report.mods.iter().filter(|m| m.is_quests).count(),
         report.jars_without_lang
     );
     Ok(())
@@ -235,6 +262,8 @@ fn cli_run(
         reuse_existing: settings.reuse_existing,
         skip_non_latin: settings.skip_non_latin,
         books: settings.books,
+        quests: settings.quests,
+        quests_dir: settings.quests_dir(),
         pack_path: settings.pack_path(),
         cache: Some(translate::open_cache(&settings)),
         library: crate::library::open_read_for_settings(&settings),
@@ -247,10 +276,11 @@ fn cli_run(
         .filter(|m| m.has_content())
         .collect();
     println!(
-        "модов с локализацией или книгами: {} (с локализацией: {}, с книгами: {})",
-        mods.len(),
+        "модов с локализацией, книгами или квестами: {} (с локализацией: {}, с книгами: {}, с квестами: {})",
+        mods.iter().filter(|m| !m.is_quests).count(),
         mods.iter().filter(|m| m.has_langs()).count(),
-        mods.iter().filter(|m| m.book_pages > 0).count()
+        mods.iter().filter(|m| m.book_total > 0).count(),
+        mods.iter().filter(|m| m.is_quests).count()
     );
     for warning in &report.warnings {
         println!("предупреждение: {warning}");
@@ -268,12 +298,33 @@ fn cli_run(
             .sum();
         println!("dry-run: строк в языковых файлах: {todo}");
         if settings.books {
-            let book_pages: usize = mods.iter().map(|m| m.book_pages).sum();
-            let book_strings: usize = mods.iter().map(|m| m.book_strings).sum();
-            let book_todo: usize = mods.iter().map(|m| m.book_todo).sum();
-            println!(
-                "dry-run: книг Patchouli: {book_pages} стр., {book_strings} строк (к переводу {book_todo} стр.)"
-            );
+            let books = model::books_summary(&mods, false);
+            if books.books > 0 {
+                println!(
+                    "dry-run: книг Patchouli: {}/{} переведено · страниц: {} (готово {}, к переводу {}), строк: {} (к переводу {}) · записать в пак: {} стр.",
+                    books.books_done,
+                    books.books,
+                    books.pages,
+                    books.pages_done,
+                    books.pages_todo,
+                    books.strings,
+                    books.strings_todo,
+                    books.pages_write
+                );
+            }
+        }
+        if settings.quests {
+            let quests = model::quests_summary(&mods, false);
+            if quests.keys > 0 {
+                println!(
+                    "dry-run: квесты FTB Quests: ключей {}/{} переведено · строк: {} (к переводу {}) · записать ключей: {}",
+                    quests.keys_done,
+                    quests.keys,
+                    quests.strings,
+                    quests.strings_todo,
+                    quests.keys_write
+                );
+            }
         }
         let conflicts = model::source_conflicts(&mods);
         println!(
@@ -316,8 +367,27 @@ fn cli_run(
                     o.truncated,
                     o.empty
                 );
-                if o.book_pages > 0 || o.book_strings > 0 {
-                    println!("книги: {} страниц, {} строк", o.book_pages, o.book_strings);
+                if o.book_pages > 0 || o.book_strings > 0 || o.book_misses > 0 {
+                    let misses = if o.book_misses > 0 {
+                        format!(", без перевода {}", o.book_misses)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "книги: {} страниц, {} строк{misses}",
+                        o.book_pages, o.book_strings
+                    );
+                }
+                if o.quest_keys > 0 || o.quest_strings > 0 || o.quest_misses > 0 {
+                    let misses = if o.quest_misses > 0 {
+                        format!(", без перевода {}", o.quest_misses)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "квесты: {} ключей, {} строк{misses}",
+                        o.quest_keys, o.quest_strings
+                    );
                 }
                 println!("ресурспак: {}", o.pack_path.display());
                 if let Some(report_path) = &o.report_path {

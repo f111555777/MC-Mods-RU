@@ -31,12 +31,36 @@ pub struct ModEntry {
     pub library_strings: usize,
     /// Строк, взятых из модели-кэша текущего прогона.
     pub cache_strings: usize,
-    /// Страниц книг Patchouli, найденных при сканировании.
+    /// Всего книг Patchouli в моде (без шаблонов и отключённых книг).
+    pub book_total: usize,
+    /// Книг, переведённых полностью (ru_ru в jar/паке или всё покрыто кэшем/языком).
+    pub book_done: usize,
+    /// Страниц книг с литеральным текстом.
     pub book_pages: usize,
+    /// Страниц, перевод которых уже готов (jar/пак/кэш).
+    pub book_pages_done: usize,
     /// Переводимых строк в этих страницах.
     pub book_strings: usize,
-    /// Страниц книг, которые нужно перевести (нет ru_ru и книга включена).
+    /// Строк, которые ещё нужно перевести (нет в jar/паке/кэше).
+    pub book_strings_todo: usize,
+    /// Страниц книг, которые нужно перевести (не покрыты jar/паком/кэшем).
     pub book_todo: usize,
+    /// Страниц книг, которые нужно записать или обновить в ресурспаке.
+    pub book_pages_write: usize,
+    /// Синтетическая запись FTB Quests (`source_path` — папка `config/ftbquests/quests`).
+    pub is_quests: bool,
+    /// Квесты в legacy-формате 1.20.1 (правка глав на месте).
+    pub quest_legacy: bool,
+    /// Ключей квестов с переводимым текстом.
+    pub quest_keys: usize,
+    /// Ключей, покрытых русским переводом или кэшем.
+    pub quest_keys_done: usize,
+    /// Переводимых строк в квестах.
+    pub quest_strings: usize,
+    /// Строк квестов, которых нет ни в переводе, ни в кэше.
+    pub quest_strings_todo: usize,
+    /// Ключей/полей, которые нужно записать или обновить.
+    pub quest_keys_write: usize,
     pub selected: bool,
     pub error: Option<String>,
 }
@@ -69,9 +93,21 @@ impl ModEntry {
             todo: 0,
             library_strings: 0,
             cache_strings: 0,
+            book_total: 0,
+            book_done: 0,
             book_pages: 0,
+            book_pages_done: 0,
             book_strings: 0,
+            book_strings_todo: 0,
             book_todo: 0,
+            book_pages_write: 0,
+            is_quests: false,
+            quest_legacy: false,
+            quest_keys: 0,
+            quest_keys_done: 0,
+            quest_strings: 0,
+            quest_strings_todo: 0,
+            quest_keys_write: 0,
             selected: true,
             error: None,
         }
@@ -81,9 +117,47 @@ impl ModEntry {
         !self.namespaces.is_empty()
     }
 
-    /// В моде есть что переводить: языковые файлы или страницы книг Patchouli.
+    /// В моде есть что переводить: языковые файлы, книги Patchouli или квесты.
     pub fn has_content(&self) -> bool {
-        self.has_langs() || self.book_pages > 0
+        self.has_langs() || self.book_total > 0 || self.book_pages > 0 || self.is_quests
+    }
+
+    /// Строки, которые показывает таблица в столбце «Строк» (у квестов — свои).
+    pub fn display_strings(&self) -> usize {
+        if self.is_quests {
+            self.quest_strings
+        } else {
+            self.strings
+        }
+    }
+
+    /// Строки, которые таблица показывает в столбце «К переводу».
+    pub fn display_todo(&self) -> usize {
+        if self.is_quests {
+            self.quest_strings_todo
+        } else {
+            self.todo
+        }
+    }
+
+    /// Осталось перевести книг целиком.
+    pub fn books_todo(&self) -> usize {
+        self.book_total.saturating_sub(self.book_done)
+    }
+
+    /// Есть работа по книгам: есть что перевести или что дописать в ресурспак.
+    pub fn has_book_work(&self) -> bool {
+        self.book_todo > 0 || self.book_pages_write > 0
+    }
+
+    /// Есть работа по квестам: перевести строки или записать/обновить ключи.
+    pub fn has_quest_work(&self) -> bool {
+        self.is_quests && (self.quest_strings_todo > 0 || self.quest_keys_write > 0)
+    }
+
+    /// Моду ещё есть что делать: строки интерфейса, книги или квесты.
+    pub fn needs_work(&self) -> bool {
+        self.todo > 0 || self.has_book_work() || self.has_quest_work()
     }
 }
 
@@ -132,6 +206,7 @@ pub enum Phase {
     Recover,
     Save,
     Books,
+    Quests,
     Build,
 }
 
@@ -297,11 +372,27 @@ pub fn lang_summary(mods: &[ModEntry], selected_only: bool) -> (usize, usize, us
     (jars, strings, todo)
 }
 
-/// Сводка по книгам Patchouli для выбранных модов: (страниц, строк, страниц к переводу).
-pub fn books_summary(mods: &[ModEntry], selected_only: bool) -> (usize, usize, usize) {
-    let mut pages = 0;
-    let mut strings = 0;
-    let mut todo = 0;
+/// Сводка по книгам Patchouli для выбранных модов.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BooksSummary {
+    pub books: usize,
+    pub books_done: usize,
+    pub pages: usize,
+    pub pages_done: usize,
+    pub pages_todo: usize,
+    pub pages_write: usize,
+    pub strings: usize,
+    pub strings_todo: usize,
+}
+
+impl BooksSummary {
+    pub fn books_todo(&self) -> usize {
+        self.books.saturating_sub(self.books_done)
+    }
+}
+
+pub fn books_summary(mods: &[ModEntry], selected_only: bool) -> BooksSummary {
+    let mut out = BooksSummary::default();
     for m in mods {
         if selected_only && !m.selected {
             continue;
@@ -309,11 +400,51 @@ pub fn books_summary(mods: &[ModEntry], selected_only: bool) -> (usize, usize, u
         if m.error.is_some() {
             continue;
         }
-        pages += m.book_pages;
-        strings += m.book_strings;
-        todo += m.book_todo;
+        out.books += m.book_total;
+        out.books_done += m.book_done;
+        out.pages += m.book_pages;
+        out.pages_done += m.book_pages_done;
+        out.pages_todo += m.book_todo;
+        out.pages_write += m.book_pages_write;
+        out.strings += m.book_strings;
+        out.strings_todo += m.book_strings_todo;
     }
-    (pages, strings, todo)
+    out
+}
+
+/// Сводка по квестам FTB Quests для выбранных записей.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuestsSummary {
+    pub keys: usize,
+    pub keys_done: usize,
+    pub strings: usize,
+    pub strings_todo: usize,
+    pub keys_write: usize,
+}
+
+impl QuestsSummary {
+    /// Есть работа: перевести строки или записать ключи.
+    pub fn has_work(&self) -> bool {
+        self.strings_todo > 0 || self.keys_write > 0
+    }
+}
+
+pub fn quests_summary(mods: &[ModEntry], selected_only: bool) -> QuestsSummary {
+    let mut out = QuestsSummary::default();
+    for m in mods {
+        if selected_only && !m.selected {
+            continue;
+        }
+        if m.error.is_some() || !m.is_quests {
+            continue;
+        }
+        out.keys += m.quest_keys;
+        out.keys_done += m.quest_keys_done;
+        out.strings += m.quest_strings;
+        out.strings_todo += m.quest_strings_todo;
+        out.keys_write += m.quest_keys_write;
+    }
+    out
 }
 
 /// Имя пака по выбранным модам: «Название (RU)», для нескольких — «Первый + N (RU)»,
@@ -409,5 +540,63 @@ mod tests {
             entry("Hidden", false),
         ];
         assert_eq!(suggested_pack_name(&mods), "Jei (RU)");
+    }
+
+    #[test]
+    fn books_summary_and_work_flags_count_selected_only() {
+        let mut partial = entry("Apotheosis", true);
+        partial.book_total = 2;
+        partial.book_done = 1;
+        partial.book_pages = 5;
+        partial.book_pages_done = 3;
+        partial.book_todo = 2;
+        partial.book_pages_write = 1;
+        partial.book_strings = 12;
+        partial.book_strings_todo = 4;
+        let mut hidden = entry("Hidden", false);
+        hidden.book_total = 1;
+        hidden.book_done = 1;
+        hidden.book_pages = 4;
+        let mut broken = entry("Broken", true);
+        broken.error = Some("boom".to_string());
+        broken.book_total = 3;
+
+        let selected = books_summary(std::slice::from_ref(&partial), true);
+        assert_eq!(selected.books, 2);
+        assert_eq!(selected.books_done, 1);
+        assert_eq!(selected.books_todo(), 1);
+        assert_eq!(selected.pages, 5);
+        assert_eq!(selected.pages_done, 3);
+        assert_eq!(selected.pages_todo, 2);
+        assert_eq!(selected.pages_write, 1);
+        assert_eq!(selected.strings, 12);
+        assert_eq!(selected.strings_todo, 4);
+
+        let all = books_summary(&[partial.clone(), hidden.clone(), broken], false);
+        assert_eq!(all.books, 3);
+        assert_eq!(all.books_done, 2);
+        assert_eq!(all.pages, 9);
+        assert_eq!(all.pages_done, 3);
+
+        assert!(partial.has_book_work());
+        assert!(partial.needs_work());
+        assert!(!hidden.needs_work());
+
+        // Книга с lang-ключами: страниц нет, но в моде ещё есть строки интерфейса.
+        let mut i18n = entry("I18n", true);
+        i18n.book_total = 1;
+        i18n.todo = 1;
+        assert!(i18n.needs_work());
+
+        // Готовая книга, страницы которой надо только дописать в ресурспак.
+        let mut write_only = entry("Write", true);
+        write_only.book_total = 1;
+        write_only.book_done = 1;
+        write_only.book_pages_write = 1;
+        assert!(write_only.has_book_work());
+        assert!(write_only.needs_work());
+        write_only.book_pages_write = 0;
+        assert!(!write_only.has_book_work());
+        assert!(!write_only.needs_work());
     }
 }

@@ -13,6 +13,10 @@ pub struct ScanOptions {
     pub skip_non_latin: bool,
     /// Искать и переводить книги Patchouli.
     pub books: bool,
+    /// Искать и переводить квесты FTB Quests.
+    pub quests: bool,
+    /// Папка `config/ftbquests/quests` сборки (если есть).
+    pub quests_dir: Option<std::path::PathBuf>,
     /// Готовый ресурспак, из которого берутся уже переведённые строки.
     pub pack_path: Option<std::path::PathBuf>,
     /// Кэш переводов: строки, которые уже переведены, не попадают в «к переводу».
@@ -57,30 +61,62 @@ pub fn scan(mods_dir: &Path, opts: &mut ScanOptions) -> ScanReport {
         report
             .warnings
             .push("В папке не найдено ни одного .jar файла".to_string());
-        return report;
     }
 
-    let pack = match opts.pack_path.as_deref() {
-        Some(path) => match crate::packsource::load(path) {
-            Ok(pack) => pack,
-            Err(err) => {
-                report
-                    .warnings
-                    .push(format!("Не удалось прочитать ресурспак: {err:#}"));
-                Default::default()
+    let (pack, pack_books) = if jars.is_empty() {
+        (Default::default(), Default::default())
+    } else {
+        match opts.pack_path.clone() {
+            Some(path) => {
+                let pack = match crate::packsource::load(&path) {
+                    Ok(pack) => pack,
+                    Err(err) => {
+                        report
+                            .warnings
+                            .push(format!("Не удалось прочитать ресурспак: {err:#}"));
+                        Default::default()
+                    }
+                };
+                // Страницы книг читаем только когда перевод книг включён.
+                let pack_books = if opts.books {
+                    match crate::packsource::load_book_pages(&path) {
+                        Ok(pages) => pages,
+                        Err(err) => {
+                            report.warnings.push(format!(
+                                "Не удалось прочитать страницы книг из ресурспака: {err:#}"
+                            ));
+                            Default::default()
+                        }
+                    }
+                } else {
+                    Default::default()
+                };
+                (pack, pack_books)
             }
-        },
-        None => Default::default(),
+            None => (Default::default(), Default::default()),
+        }
     };
 
     for jar in jars {
-        match scan_jar(&jar, opts, &pack) {
+        match scan_jar(&jar, opts, &pack, &pack_books) {
             Ok(Some(entry)) => report.mods.push(entry),
             Ok(None) => report.jars_without_lang += 1,
             Err(err) => {
                 let mut entry = ModEntry::new(jar.clone());
                 entry.error = Some(err.to_string());
                 report.mods.push(entry);
+            }
+        }
+    }
+
+    // Квесты FTB Quests лежат не в jar, а в config/ftbquests/quests сборки:
+    // в список попадают одной синтетической записью «FTB Quests».
+    if let Some(dir) = opts.quests_dir.clone().filter(|_| opts.quests) {
+        if dir.is_dir() {
+            let qscan = crate::quests::scan(&dir, opts.cache.as_ref());
+            if qscan.mode != crate::quests::QuestMode::None {
+                report.warnings.extend(qscan.warnings.clone());
+                report.mods.push(crate::quests::make_entry(&dir, &qscan));
             }
         }
     }
@@ -91,6 +127,7 @@ fn scan_jar(
     path: &Path,
     opts: &mut ScanOptions,
     pack: &crate::packsource::PackTranslations,
+    pack_books: &crate::packsource::PackBookPages,
 ) -> anyhow::Result<Option<ModEntry>> {
     let file = File::open(path)?;
     let mut archive = zip::ZipArchive::new(file)?;
@@ -132,21 +169,9 @@ fn scan_jar(
         }
     }
 
-    let book_counts = if opts.books {
-        crate::books::scan(&mut archive)
-    } else {
-        crate::books::BookCounts::default()
-    };
-
-    if en_files.is_empty() && book_counts.pages == 0 {
-        return Ok(None);
-    }
-
     let mut entry = ModEntry::new(path.to_path_buf());
     read_metadata(&mut archive, &mut entry);
-    entry.book_pages = book_counts.pages;
-    entry.book_strings = book_counts.strings;
-    entry.book_todo = book_counts.todo;
+    let mut lang_map = crate::books::BookLangMap::new();
 
     for (ns, (format, en_name)) in en_files {
         let Ok(f) = archive.by_name(&en_name) else {
@@ -232,8 +257,13 @@ fn scan_jar(
         let mut ns_library = 0usize;
         let mut ns_cache = 0usize;
         let mut ns_todo = 0usize;
+        let mut info = crate::books::BookLangInfo::default();
         for (key, text) in &entries {
-            if existing.contains_key(key) || !needs_translation(text, opts.skip_non_latin) {
+            let covered =
+                existing.contains_key(key) || !needs_translation(text, opts.skip_non_latin);
+            info.entries.insert(key.clone(), text.clone());
+            if covered {
+                info.covered.insert(key.clone());
                 continue;
             }
             let library_hit = opts.library.as_mut().and_then(|library| {
@@ -247,16 +277,19 @@ fn scan_jar(
             });
             if library_hit.is_some() {
                 ns_library += 1;
+                info.covered.insert(key.clone());
             } else if opts
                 .cache
                 .as_ref()
                 .is_some_and(|cache| cache.get_valid(text).is_some())
             {
                 ns_cache += 1;
+                info.covered.insert(key.clone());
             } else {
                 ns_todo += 1;
             }
         }
+        lang_map.insert(ns.clone(), info);
 
         entry.strings += ns_strings;
         entry.todo += ns_todo;
@@ -270,8 +303,22 @@ fn scan_jar(
         });
     }
 
+    // Книги считаем после lang: для книг с текстом в lang-ключах нужно
+    // покрытие этих ключей (existing, библиотека, кэш).
+    if opts.books {
+        let counts = crate::books::scan(
+            &mut archive,
+            &crate::books::ScanContext {
+                pack_books,
+                cache: opts.cache.as_ref(),
+                lang: &lang_map,
+            },
+        );
+        crate::books::apply_counts(&mut entry, &counts);
+    }
+
     if entry.namespaces.is_empty() {
-        if entry.book_pages == 0 {
+        if entry.book_total == 0 {
             return Ok(None);
         }
         // Битый lang-файл не должен мешать переводу книг этого мода.
@@ -434,6 +481,8 @@ mod tests {
             reuse_existing: false,
             skip_non_latin: false,
             books,
+            quests: false,
+            quests_dir: None,
             pack_path: None,
             cache: None,
             library: None,
@@ -444,14 +493,146 @@ mod tests {
         let m = &report.mods[0];
         assert!(m.has_content());
         assert!(!m.has_langs());
+        assert_eq!(m.book_total, 1);
+        assert_eq!(m.book_done, 0);
         assert_eq!(m.book_pages, 1);
+        assert_eq!(m.book_pages_done, 0);
         assert_eq!(m.book_todo, 1);
+        assert_eq!(m.book_pages_write, 1);
         assert_eq!(m.book_strings, 1);
+        assert_eq!(m.book_strings_todo, 1);
         assert_eq!(report.jars_without_lang, 0);
 
         let report = crate::scan::scan(&dir, &mut make_opts(false));
         assert!(report.mods.is_empty());
         assert_eq!(report.jars_without_lang, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn i18n_book_done_is_counted_through_full_scan() {
+        use std::io::Write;
+
+        fn write_jar(jar: &std::path::Path, ru_lang: Option<&str>) {
+            fn add(zip: &mut zip::ZipWriter<std::fs::File>, name: &str, data: &str) {
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                zip.start_file(name, options).unwrap();
+                zip.write_all(data.as_bytes()).unwrap();
+            }
+            let file = std::fs::File::create(jar).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            add(
+                &mut zip,
+                "assets/demo/lang/en_us.json",
+                r#"{"book.title":"Guide","guide.page.one":"Hello","guide.page.two":"World"}"#,
+            );
+            if let Some(ru) = ru_lang {
+                add(&mut zip, "assets/demo/lang/ru_ru.json", ru);
+            }
+            add(
+                &mut zip,
+                "assets/demo/patchouli_books/guide/en_us/entries/page.json",
+                r#"{"text":"guide.page.one","title":"guide.page.two"}"#,
+            );
+            zip.finish().unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("mcmod-scan-i18n-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("i18n.jar");
+        write_jar(&jar, Some(r#"{"guide.page.one":"Привет"}"#));
+
+        let make_opts = |reuse_existing: bool| crate::scan::ScanOptions {
+            reuse_existing,
+            skip_non_latin: false,
+            books: true,
+            quests: false,
+            quests_dir: None,
+            pack_path: None,
+            cache: None,
+            library: None,
+            library_mode: crate::settings::LibraryMode::Auto,
+        };
+
+        // ru_ru покрывает только guide.page.one: книга ещё не готова.
+        let report = crate::scan::scan(&dir, &mut make_opts(true));
+        assert_eq!(report.mods.len(), 1);
+        let m = &report.mods[0];
+        assert_eq!(m.book_total, 1);
+        assert_eq!(m.book_done, 0);
+        assert_eq!(m.book_pages, 0);
+        assert_eq!(m.book_strings, 0);
+        assert_eq!(m.book_todo, 0);
+        assert_eq!(m.book_pages_write, 0);
+        assert_eq!(m.strings, 3);
+        assert_eq!(m.todo, 2);
+        assert!(m.needs_work());
+        assert!(!m.is_quests);
+
+        // Без учёта ru_ru из jar не покрыт ни один ключ — книга по-прежнему не готова.
+        let report = crate::scan::scan(&dir, &mut make_opts(false));
+        assert_eq!(report.mods[0].book_total, 1);
+        assert_eq!(report.mods[0].book_done, 0);
+        assert_eq!(report.mods[0].todo, 3);
+
+        // Все ключи покрыты — книга считается переведённой, хотя страниц с
+        // литеральным текстом у неё нет.
+        write_jar(
+            &jar,
+            Some(
+                r#"{"book.title":"Руководство","guide.page.one":"Привет","guide.page.two":"Мир"}"#,
+            ),
+        );
+        let report = crate::scan::scan(&dir, &mut make_opts(true));
+        let m = &report.mods[0];
+        assert_eq!(m.book_total, 1);
+        assert_eq!(m.book_done, 1);
+        assert_eq!(m.book_pages, 0);
+        assert_eq!(m.todo, 0);
+        assert!(!m.needs_work());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quests_are_added_as_synthetic_entry_even_without_jars() {
+        let dir = std::env::temp_dir().join(format!("mcmod-scan-quests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mods = dir.join("mods");
+        let quests = dir.join("config/ftbquests/quests/lang/en_us");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&quests).unwrap();
+        std::fs::write(
+            quests.join("chapter.snbt"),
+            "{\n\tchapter.0A.title: \"Getting Started\"\n}\n",
+        )
+        .unwrap();
+
+        let make_opts = |quests: bool| crate::scan::ScanOptions {
+            reuse_existing: true,
+            skip_non_latin: true,
+            books: true,
+            quests,
+            quests_dir: Some(dir.join("config/ftbquests/quests")),
+            pack_path: None,
+            cache: None,
+            library: None,
+            library_mode: crate::settings::LibraryMode::Auto,
+        };
+        let report = crate::scan::scan(&mods, &mut make_opts(true));
+        assert_eq!(report.mods.len(), 1);
+        let m = &report.mods[0];
+        assert!(m.is_quests);
+        assert_eq!(m.name, "FTB Quests");
+        assert_eq!(m.quest_keys, 1);
+        assert_eq!(m.quest_strings_todo, 1);
+        assert!(m.has_content());
+        assert!(m.needs_work());
+        assert_eq!(report.jars_without_lang, 0);
+
+        let report = crate::scan::scan(&mods, &mut make_opts(false));
+        assert!(report.mods.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

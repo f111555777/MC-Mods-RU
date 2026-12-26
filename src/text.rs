@@ -20,10 +20,18 @@ fn token_re() -> &'static Regex {
             r"|(\$\{[^}]{0,80}\})",
             r"|(\{\{[^}]{0,80}\}\})",
             r"|(\{[a-z0-9_.]{1,40}\})",
+            // Любые фигурные вставки в одной строке: `{image:...}`, `{@pagebreak}`,
+            // lang-ключи квестов `{atm9.quest...}`. Их содержимое не переводится.
+            r"|(\{[^{}\r\n]{1,300}\})",
             r"|(&#[0-9a-fA-F]{6})",
+            // Цветовые/стилевые коды FTB Quests (`&7`, `&l`, `&r`): переносим
+            // как жёсткие токены, чтобы модель не теряла форматирование.
+            r"|(&[0-9a-fk-or])",
             r"|(\\x\{00a7\}[0-9a-fk-orA-FK-OR])",
             // Patchouli-синтаксис форматирования: $(p), $(br2), $(#3DB53D), $(4)...
             r"|(\$\([^)]{0,60}\))",
+            // Литеральные `\n` в строках квестов (FTB сам превращает их в переносы).
+            r"|(\\n)",
         ))
         .expect("валидная регулярка токенов")
     })
@@ -617,6 +625,41 @@ mod tests {
             assert_eq!(restored, src, "roundtrip сломан: {src}");
             assert!(tokens_balanced(src, &restored));
         }
+    }
+
+    #[test]
+    fn protects_quest_braces_formatting_and_literal_newlines() {
+        let source = "&7Holystone&r Sword \\n\\nUse {image:atm:textures/a.png width:200 height:100 align:center} {@pagebreak} {atm9.quest.foo}";
+        let (guarded, toks) = protect(source);
+        assert_eq!(
+            toks,
+            vec![
+                "&7".to_string(),
+                "&r".to_string(),
+                "\\n".to_string(),
+                "\\n".to_string(),
+                "{image:atm:textures/a.png width:200 height:100 align:center}".to_string(),
+                "{@pagebreak}".to_string(),
+                "{atm9.quest.foo}".to_string(),
+            ]
+        );
+        assert_eq!(
+            guarded,
+            "[[0]]Holystone[[1]] Sword [[2]][[3]]Use [[4]] [[5]] [[6]]"
+        );
+        let restored = restore(&guarded, &toks).unwrap();
+        assert_eq!(restored, source);
+        assert!(tokens_balanced(source, &restored));
+        // Потеря литерального `\n` или кода формата — перевод не принимается.
+        assert!(!tokens_balanced(
+            "Line one\\nLine two",
+            "Строка один\nСтрока два"
+        ));
+        assert!(!tokens_balanced("&7Sword&r", "&7Меч"));
+        // Обычный амперсанд в тексте не становится токеном.
+        let (plain, plain_toks) = protect("Tom & Jerry");
+        assert!(plain_toks.is_empty(), "{plain_toks:?}");
+        assert_eq!(plain, "Tom & Jerry");
     }
 
     #[test]

@@ -7,6 +7,14 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps):"
+    ignore:
+      # Обновления rusqlite 0.x требуют ручной миграции кода
+      # (например, 0.44 убрал реализацию FromSql для usize).
+      # Патчи 0.37.x по-прежнему разрешены.
+      - dependency-name: "rusqlite"
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-major"
 
   - package-ecosystem: github-actions
     directory: "/"

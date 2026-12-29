@@ -12,7 +12,10 @@ use sha2::{Digest, Sha256};
 
 use crate::library::{self, Library, Origin};
 use crate::model::{LogLevel, LogLine, ModEntry, Phase, Progress};
-use crate::pack::{PackSpec, pack_file_name, update_resource_pack, write_resource_pack};
+use crate::pack::{
+    PackSpec, copy_resource_pack, pack_file_name, update_resource_pack, write_resource_pack,
+    write_resource_pack_from,
+};
 use crate::providers::{Translator, parse_translations, translation_valid, validate_translation};
 use crate::settings::{LibraryMode, Settings};
 use crate::text::{
@@ -829,8 +832,19 @@ fn run_job_inner(
             .expect("переводчик создан, когда есть строки для перевода");
         let _ = progress.save();
 
-        let batches = make_batches(&queue, settings.batch_size.max(1), 4200);
+        let batch_budget = batch_char_budget(settings.batch_size);
+        let batches = make_batches(&queue, settings.batch_size.max(1), batch_budget);
         progress.batch_total = batches.len();
+        log_at(
+            tx,
+            LogLevel::Info,
+            format!(
+                "Батчей: {} · строк в запросе: до {} · символов в запросе: до {}",
+                batches.len(),
+                settings.batch_size.max(1),
+                batch_budget
+            ),
+        );
         let mut retry_requests = 0usize;
         let mut recovered = 0usize;
         let mut lost = 0usize;
@@ -1361,16 +1375,23 @@ fn run_job_inner(
     } else {
         settings.pack_name.trim().to_string()
     };
+    let existing_source = settings.pack_path();
+    // Готовый пак дописывается на месте, только если имя пака не меняли.
+    // Если пользователь указал другое имя — собираем новый zip в папке вывода
+    // на основе выбранного, не трогая исходник.
+    let continue_existing = existing_source
+        .as_ref()
+        .is_some_and(|source| pack_name_matches_path(source, &pack_name));
+    let output_path = if continue_existing {
+        existing_source
+            .clone()
+            .expect("continue_existing возможен только при выбранном готовом паке")
+    } else {
+        out_dir.join(format!("{}.zip", pack_file_name(&pack_name)))
+    };
     // Правки, сделанные руками в прошлом паке, должны пережить пересборку:
     // значение, отличающееся от свежего перевода, считаем ручной правкой.
-    let previous = if settings.pack_path().is_none() {
-        crate::packsource::load(
-            &out_dir.join(format!("{}.zip", crate::pack::pack_file_name(&pack_name))),
-        )
-        .unwrap_or_default()
-    } else {
-        Default::default()
-    };
+    let previous = crate::packsource::load(&output_path).unwrap_or_default();
     // В пак попадает только перевод: английский исходник перекрыл бы ru_ru.json мода.
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (ns, data) in &namespaces {
@@ -1424,26 +1445,76 @@ fn run_job_inner(
     if !has_lang_out && book_files.is_empty() && !quest_done {
         anyhow::bail!("нечего записывать: нет ни одного перевода");
     }
-    let pack_path = if let Some(target) = settings.pack_path() {
-        if has_lang_out {
-            let path =
-                update_resource_pack(&target, &out, crate::pack::format_for(settings.pack_format))?;
-            log_at(
-                tx,
-                LogLevel::Ok,
-                format!(
-                    "Дописан в готовый ресурспак: {} · namespace: {} · строк: {}",
-                    path.display(),
-                    out.len(),
-                    lang_count
-                ),
-            );
-            path
+    let in_place = existing_source.is_some() && continue_existing;
+    let pack_path = if let Some(source) = existing_source {
+        if continue_existing {
+            if has_lang_out {
+                let path = update_resource_pack(
+                    &source,
+                    &out,
+                    crate::pack::format_for(settings.pack_format),
+                )?;
+                log_at(
+                    tx,
+                    LogLevel::Ok,
+                    format!(
+                        "Дописан в готовый ресурспак: {} · namespace: {} · строк: {}",
+                        path.display(),
+                        out.len(),
+                        lang_count
+                    ),
+                );
+                path
+            } else {
+                source
+            }
         } else {
-            target
+            // Новое имя пака: создаём отдельный zip на основе выбранного
+            // готового пака; исходный файл остаётся нетронутым.
+            let path = if has_lang_out {
+                // Если новый пак уже существует с прошлого запуска — обновляем
+                // его самого, иначе засеваем из выбранного готового пака.
+                let base = if output_path.exists() {
+                    output_path.clone()
+                } else {
+                    source.clone()
+                };
+                let path = write_resource_pack_from(
+                    &base,
+                    &output_path,
+                    &out,
+                    crate::pack::format_for(settings.pack_format),
+                )?;
+                log_at(
+                    tx,
+                    LogLevel::Ok,
+                    format!(
+                        "Собран новый ресурспак: {} (на основе {}) · namespace: {} · строк: {}",
+                        path.display(),
+                        source.display(),
+                        out.len(),
+                        lang_count
+                    ),
+                );
+                path
+            } else if output_path.exists() {
+                output_path.clone()
+            } else {
+                let path = copy_resource_pack(&source, &output_path)?;
+                log_at(
+                    tx,
+                    LogLevel::Ok,
+                    format!(
+                        "Новый ресурспак создан копией готового: {} (из {})",
+                        path.display(),
+                        source.display()
+                    ),
+                );
+                path
+            };
+            path
         }
     } else {
-        let target_path = out_dir.join(format!("{}.zip", pack_file_name(&pack_name)));
         let path = if has_lang_out {
             write_resource_pack(
                 &out_dir,
@@ -1462,26 +1533,6 @@ fn run_job_inner(
                 "Русификация модов (mcmod-ru)",
             )?
         };
-        // Удаляем ресурспак прошлого запуска, если имя пака или папка вывода сменились.
-        // Иначе старые zip с прошлыми названиями остаются в папке: пользователь переводит
-        // ещё моды, ждёт обновления имени, а видит старый файл с прежним названием.
-        // Удаляем только пакеты, созданные приложением (поле заполняется только в
-        // ветке «создать ресурспак» выше). Пользовательский готовый пак (existing_pack)
-        // никогда не трогаем.
-        let user_pack = settings.pack_path();
-        if let Some(prev) = &settings.last_pack_path {
-            let same_dir = prev
-                .parent()
-                .map(|p| p == out_dir.as_path())
-                .unwrap_or(false);
-            let is_user_pack = user_pack.as_ref() == Some(prev);
-            if prev != &target_path && same_dir && !is_user_pack {
-                let _ = std::fs::remove_file(prev);
-                let _ = std::fs::remove_file(prev.with_extension("zip.bak"));
-                let _ = std::fs::remove_file(prev.with_extension("zip.tmp"));
-            }
-        }
-        settings.last_pack_path = Some(target_path);
         if has_lang_out {
             log_at(
                 tx,
@@ -1496,6 +1547,28 @@ fn run_job_inner(
         }
         path
     };
+    // Удаляем ресурспак прошлого запуска, если имя пака или папка вывода сменились.
+    // Иначе старые zip с прошлыми названиями остаются в папке: пользователь переводит
+    // ещё моды, ждёт обновления имени, а видит старый файл с прежним названием.
+    // Учитываем только пакеты, созданные приложением (в т.ч. новый zip на основе
+    // готового пака): пак пользователя, обновлённый на месте, не трогаем и в
+    // last_pack_path не записываем.
+    if !in_place {
+        let user_pack = settings.pack_path();
+        if let Some(prev) = &settings.last_pack_path {
+            let same_dir = prev
+                .parent()
+                .map(|p| p == out_dir.as_path())
+                .unwrap_or(false);
+            let is_user_pack = user_pack.as_ref() == Some(prev);
+            if prev != &output_path && same_dir && !is_user_pack {
+                let _ = std::fs::remove_file(prev);
+                let _ = std::fs::remove_file(prev.with_extension("zip.bak"));
+                let _ = std::fs::remove_file(prev.with_extension("zip.tmp"));
+            }
+        }
+        settings.last_pack_path = Some(output_path.clone());
+    }
 
     // Страницы книг дописываются в тот же ресурспак после lang-файлов.
     let pack_path = if book_files.is_empty() {
@@ -1682,6 +1755,34 @@ pub(crate) fn short(text: &str) -> String {
     } else {
         short
     }
+}
+
+/// Ограничение по символам на один запрос. Раньше было жёстко 4200 символов,
+/// из-за чего при «Строк в запросе = 60» батчи всё равно резались примерно
+/// по 20 длинных строк. Теперь бюджет растёт вместе с настройкой (210 символов
+/// на строку, но не меньше прежних 4200 для 20 строк).
+pub(crate) fn batch_char_budget(batch_size: usize) -> usize {
+    const CHARS_PER_LINE: usize = 210;
+    const MIN_CHAR_BUDGET: usize = 4200;
+    batch_size
+        .max(1)
+        .saturating_mul(CHARS_PER_LINE)
+        .max(MIN_CHAR_BUDGET)
+}
+
+/// Совпадает ли желаемое имя пака с именем файла выбранного готового пака.
+/// Сравниваем и «сырое» имя (файл пользователя мог называться с символами,
+/// которые мы бы заменили при сборке нового zip), и безопасное имя файла.
+pub(crate) fn pack_name_matches_path(path: &std::path::Path, pack_name: &str) -> bool {
+    let Some(stem) = path.file_stem() else {
+        return false;
+    };
+    let stem = stem.to_string_lossy().to_lowercase();
+    let raw = pack_name.trim().to_lowercase();
+    if raw.is_empty() {
+        return false;
+    }
+    stem == raw || stem == pack_file_name(pack_name).to_lowercase()
 }
 
 pub(crate) fn make_batches(
@@ -1942,6 +2043,53 @@ mod tests {
     fn cache_salt_keeps_empty_glossary_compat() {
         assert_eq!(cache_salt("model"), "model|v2|");
         assert_ne!(cache_salt("model-a"), cache_salt("model-b"));
+    }
+
+    #[test]
+    fn batch_char_budget_grows_with_batch_size() {
+        assert_eq!(batch_char_budget(1), 4200);
+        assert_eq!(batch_char_budget(20), 4200);
+        assert_eq!(batch_char_budget(60), 12600);
+        assert_eq!(batch_char_budget(80), 16800);
+    }
+
+    #[test]
+    fn sixty_long_lines_fit_one_batch_with_scaled_budget() {
+        // 60 строк по 200 символов = 12 000 символов: старый жёсткий бюджет 4200
+        // резал их на части, новый бюджет для 60 строк — одна полная пачка.
+        let lines: Vec<String> = (0..60)
+            .map(|index| format!("{index:02} {}", "x".repeat(197)))
+            .collect();
+        assert_eq!(lines[0].chars().count(), 200);
+        assert!(make_batches(&lines, 60, 4200).len() > 1);
+        let batches = make_batches(&lines, 60, batch_char_budget(60));
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 60);
+    }
+
+    #[test]
+    fn single_line_longer_than_budget_stays_whole() {
+        let lines = vec!["a".repeat(20_000), "b".repeat(10)];
+        let batches = make_batches(&lines, 60, batch_char_budget(60));
+        assert_eq!(batches, vec![vec![0], vec![1]]);
+    }
+
+    #[test]
+    fn pack_name_matches_existing_stem_case_insensitively() {
+        let path = std::path::Path::new("D:\\out\\Мой пак.zip");
+        assert!(pack_name_matches_path(path, "Мой пак"));
+        assert!(pack_name_matches_path(path, "  МОЙ ПАК  "));
+        assert!(!pack_name_matches_path(path, "Мой пак 2.0"));
+        assert!(!pack_name_matches_path(path, ""));
+        // Безопасное имя файла (с заменой недопустимых символов) тоже совпадает.
+        assert!(pack_name_matches_path(
+            std::path::Path::new("a_b.zip"),
+            "a/b"
+        ));
+        assert!(!pack_name_matches_path(
+            std::path::Path::new("a_b.zip"),
+            "a/b 2"
+        ));
     }
 
     fn cache_with(entries: &[(&str, &str)]) -> Cache {

@@ -144,11 +144,46 @@ pub fn update_resource_pack(
     namespaces: &BTreeMap<String, BTreeMap<String, String>>,
     format: LangFormat,
 ) -> Result<PathBuf> {
-    let source =
-        File::open(path).with_context(|| format!("не удалось открыть {}", path.display()))?;
+    merge_resource_pack(path, path, namespaces, format, true)
+}
+
+/// Создаёт новый zip `target` на основе содержимого `source` (все файлы
+/// копируются как есть) и вливает в него переводы `namespaces`.
+/// Исходный `source` при `target != source` не изменяется.
+pub fn write_resource_pack_from(
+    source: &Path,
+    target: &Path,
+    namespaces: &BTreeMap<String, BTreeMap<String, String>>,
+    format: LangFormat,
+) -> Result<PathBuf> {
+    merge_resource_pack(source, target, namespaces, format, true)
+}
+
+/// Копирует ресурспак в новый файл (атомарно, с резервной копией при замене).
+pub fn copy_resource_pack(source: &Path, target: &Path) -> Result<PathBuf> {
+    let empty: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    merge_resource_pack(source, target, &empty, LangFormat::Json, false)
+}
+
+fn merge_resource_pack(
+    source_path: &Path,
+    target_path: &Path,
+    namespaces: &BTreeMap<String, BTreeMap<String, String>>,
+    format: LangFormat,
+    require_changes: bool,
+) -> Result<PathBuf> {
+    if source_path == target_path && !require_changes {
+        return Ok(target_path.to_path_buf());
+    }
+    let source = File::open(source_path)
+        .with_context(|| format!("не удалось открыть {}", source_path.display()))?;
     let mut archive = zip::ZipArchive::new(source).context("некорректный zip")?;
 
-    let tmp = path.with_extension("zip.tmp");
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("не удалось создать папку {}", parent.display()))?;
+    }
+    let tmp = target_path.with_extension("zip.tmp");
     let file =
         File::create(&tmp).with_context(|| format!("не удалось создать {}", tmp.display()))?;
     let mut zip = ZipWriter::new(file);
@@ -237,23 +272,23 @@ pub fn update_resource_pack(
         let _ = std::fs::remove_file(&tmp);
         err
     })?;
-    if touched == 0 {
+    if require_changes && touched == 0 {
         let _ = std::fs::remove_file(&tmp);
         anyhow::bail!("нечего записывать: нет ни одного перевода");
     }
     // Резервная копия оригинала перед заменой (не затираем существующий .bak).
-    let backup = path.with_extension("zip.bak");
-    if !backup.exists() && path.exists() {
-        let _ = std::fs::copy(path, &backup);
+    let backup = target_path.with_extension("zip.bak");
+    if !backup.exists() && target_path.exists() {
+        let _ = std::fs::copy(target_path, &backup);
     }
-    std::fs::rename(&tmp, path).map_err(|err| {
+    std::fs::rename(&tmp, target_path).map_err(|err| {
         let _ = std::fs::remove_file(&tmp);
         anyhow::anyhow!(
             "не удалось заменить {} — закройте игру и повторите: {err}",
-            path.display()
+            target_path.display()
         )
     })?;
-    Ok(path.to_path_buf())
+    Ok(target_path.to_path_buf())
 }
 
 /// Добавляет/заменяет файлы в существующем ресурспаке (например, страницы книг
@@ -514,6 +549,105 @@ mod tests {
             .unwrap();
         assert_eq!(extra, "sentinel");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_resource_pack_from_seeds_new_zip_without_touching_source() {
+        let dir = std::env::temp_dir().join(format!("mcmod-pack-from-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("old.zip");
+        {
+            let file = File::create(&source).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("pack.mcmeta", options).unwrap();
+            zip.write_all(b"{\"pack\":{\"pack_format\":15}}").unwrap();
+            zip.start_file("assets/demo/lang/ru_ru.json", options)
+                .unwrap();
+            zip.write_all(r#"{"item.a":"Старое","item.keep":"Оставить"}"#.as_bytes())
+                .unwrap();
+            zip.start_file("assets/demo/textures/custom.bin", options)
+                .unwrap();
+            zip.write_all(&[0u8, 1, 2, 255]).unwrap();
+            zip.finish().unwrap();
+        }
+        let source_bytes = std::fs::read(&source).unwrap();
+        let target = dir.join("new name.zip");
+        let namespaces = BTreeMap::from([(
+            "demo".to_string(),
+            BTreeMap::from([
+                ("item.a".to_string(), "Новое".to_string()),
+                ("item.b".to_string(), "Добавлено".to_string()),
+            ]),
+        )]);
+        let path =
+            write_resource_pack_from(&source, &target, &namespaces, LangFormat::Json).unwrap();
+        assert_eq!(path, target);
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            source_bytes,
+            "исходный пак не должен меняться"
+        );
+        assert!(!dir.join("new name.zip.tmp").exists());
+
+        let mut zip = zip::ZipArchive::new(File::open(&target).unwrap()).unwrap();
+        let mut lang = String::new();
+        zip.by_name("assets/demo/lang/ru_ru.json")
+            .unwrap()
+            .read_to_string(&mut lang)
+            .unwrap();
+        let parsed: BTreeMap<String, String> =
+            parse_json_lang(&lang).unwrap().into_iter().collect();
+        assert_eq!(parsed.get("item.a").map(String::as_str), Some("Новое"));
+        assert_eq!(
+            parsed.get("item.keep").map(String::as_str),
+            Some("Оставить")
+        );
+        assert_eq!(parsed.get("item.b").map(String::as_str), Some("Добавлено"));
+        let mut meta = String::new();
+        zip.by_name("pack.mcmeta")
+            .unwrap()
+            .read_to_string(&mut meta)
+            .unwrap();
+        assert!(meta.contains("pack_format"));
+        let mut custom = Vec::new();
+        zip.by_name("assets/demo/textures/custom.bin")
+            .unwrap()
+            .read_to_end(&mut custom)
+            .unwrap();
+        assert_eq!(custom, vec![0, 1, 2, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_resource_pack_copies_entries_and_allows_same_path() {
+        let dir = std::env::temp_dir().join(format!("mcmod-pack-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.zip");
+        {
+            let file = File::create(&source).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("pack.mcmeta", options).unwrap();
+            zip.write_all(b"{\"pack\":{\"pack_format\":15}}").unwrap();
+            zip.finish().unwrap();
+        }
+        let copy = dir.join("copy.zip");
+        assert_eq!(copy_resource_pack(&source, &copy).unwrap(), copy);
+        let mut zip = zip::ZipArchive::new(File::open(&copy).unwrap()).unwrap();
+        let mut meta = String::new();
+        zip.by_name("pack.mcmeta")
+            .unwrap()
+            .read_to_string(&mut meta)
+            .unwrap();
+        assert_eq!(meta, "{\"pack\":{\"pack_format\":15}}");
+        // Совпадение путей — не ошибка и не перезапись.
+        assert_eq!(copy_resource_pack(&source, &source).unwrap(), source);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

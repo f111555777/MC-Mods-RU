@@ -31,10 +31,10 @@ use crate::settings::Settings;
 use crate::snbt::{self, ListKind, Node, Snbt};
 use crate::text::{has_cyrillic, strip_tokens};
 use crate::translate::{
-    Cache, Event, Miss, PromptKind, make_batches, miss_label, request_many_ex, short,
+    Cache, Event, Miss, PromptKind, batch_char_budget, make_batches, miss_label, request_many_ex,
+    short,
 };
 
-const QUEST_CHAR_BUDGET: usize = 4200;
 const MAX_LANG_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Формат квестов в каталоге `config/ftbquests/quests`.
@@ -949,7 +949,7 @@ fn translate_pending(
     if pending.is_empty() {
         return Ok(Some(failed));
     }
-    let batches = make_batches(pending, batch_size.max(1), QUEST_CHAR_BUDGET);
+    let batches = make_batches(pending, batch_size.max(1), batch_char_budget(batch_size));
     progress.batch_total = batches.len();
     progress.batch_index = 0;
     for batch in batches {

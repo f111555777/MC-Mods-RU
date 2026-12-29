@@ -22,7 +22,9 @@ use crate::packsource::PackBookPages;
 use crate::providers::{Translator, translation_valid};
 use crate::settings::Settings;
 use crate::text::{has_cyrillic, needs_translation, strip_tokens};
-use crate::translate::{Cache, Event, Miss, make_batches, miss_label, request_many, short};
+use crate::translate::{
+    Cache, Event, Miss, batch_char_budget, make_batches, miss_label, request_many, short,
+};
 
 /// Ключи, значения которых переводятся на любой глубине JSON.
 const WHITELIST: &[&str] = &[
@@ -72,7 +74,6 @@ const SKIP_SUBTREES: &[&str] = &[
 ];
 
 const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024;
-const BOOK_CHAR_BUDGET: usize = 4200;
 /// Сколько раз отдельная строка книги повторяется после ошибки judge.
 const BOOK_RETRY_ATTEMPTS: usize = 2;
 
@@ -818,7 +819,11 @@ fn translate_with(
             let mut model_hits = 0usize;
             let mut page_failed = 0usize;
             if !pending.is_empty() {
-                let batches = make_batches(&pending, settings.batch_size.max(1), BOOK_CHAR_BUDGET);
+                let batches = make_batches(
+                    &pending,
+                    settings.batch_size.max(1),
+                    batch_char_budget(settings.batch_size),
+                );
                 for batch in batches {
                     if cancel.load(Ordering::Relaxed) {
                         cache.flush();

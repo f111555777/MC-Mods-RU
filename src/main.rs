@@ -331,8 +331,19 @@ fn cli_run(
             "dry-run: конфликтов namespace/key с разными исходниками: {}",
             conflicts.len()
         );
-        for (namespace, key, first_mod, second_mod) in conflicts.iter().take(10) {
-            println!("  {namespace}/{key}: {first_mod} <> {second_mod}");
+        for conflict in conflicts.iter().take(10) {
+            let variants: Vec<String> = conflict
+                .variants
+                .iter()
+                .map(|(mod_name, source)| format!("{mod_name}: {source:?}"))
+                .collect();
+            println!(
+                "  {}/{}: {} · в паке победит «{}»",
+                conflict.namespace,
+                conflict.key,
+                variants.join(" <> "),
+                conflict.winner_mod
+            );
         }
         println!("dry-run: файлы и кэш не изменялись, запросы к LLM не отправлялись");
         return Ok(());

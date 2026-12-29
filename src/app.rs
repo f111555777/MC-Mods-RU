@@ -9,8 +9,8 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::game;
 use crate::model::{
-    LogLevel, LogLine, ModEntry, Phase, Progress, ScanReport, books_summary, format_duration,
-    lang_summary, quests_summary, suggested_pack_name,
+    LogLevel, LogLine, ModEntry, Phase, Progress, ScanReport, SourceConflict, books_summary,
+    format_duration, lang_summary, quests_summary, suggested_pack_name,
 };
 use crate::scan::ScanOptions;
 use crate::settings::{LibraryMode, ProviderKind, Settings};
@@ -96,7 +96,7 @@ pub struct App {
     pack_path_edited: bool,
     checking: bool,
     scan_generation: u64,
-    conflict_warnings: Vec<String>,
+    conflicts: Vec<SourceConflict>,
 }
 
 impl App {
@@ -138,7 +138,7 @@ impl App {
             pack_path_edited: false,
             checking: false,
             scan_generation: 0,
-            conflict_warnings: Vec::new(),
+            conflicts: Vec::new(),
         };
         if let Some(dir) = app.settings.progress_dir.as_deref() {
             if let Ok(saved) = Progress::load(&dir.join("progress.json")) {
@@ -191,6 +191,7 @@ impl App {
         }
         self.mods.clear();
         self.warnings.clear();
+        self.conflicts.clear();
         self.jars_without_lang = 0;
         self.push_log(format!("Сканирую {}", dir.display()));
 
@@ -512,10 +513,13 @@ impl App {
                     };
                     self.push_toast(LogLevel::Ok, text, Duration::from_secs(6));
                 }
-                // Пишем путь к ресурспаку только для пакетов, созданных приложением.
-                // Для готового пака пользователя (existing_pack) путь не сохраняется,
+                // Пишем путь к ресурспаку только для пакетов, созданных приложением:
+                // обычная сборка или новый zip на основе готового пака с другим именем.
+                // Готовый пак пользователя, обновлённый на месте, не запоминаем,
                 // чтобы следующий запуск в обычном режиме не удалил чужой zip.
-                if !self.settings.existing_pack {
+                let updated_existing_in_place = self.settings.existing_pack
+                    && self.settings.pack_path().as_deref() == Some(outcome.pack_path.as_path());
+                if !updated_existing_in_place {
                     self.settings.last_pack_path = Some(outcome.pack_path.clone());
                 }
                 self.outcome = Some(outcome);
@@ -585,18 +589,12 @@ impl App {
             library_hits,
             cache_hits
         ));
-        self.conflict_warnings = crate::model::source_conflicts(&self.mods)
-            .into_iter()
-            .take(10)
-            .map(|(namespace, key, first_mod, second_mod)| {
-                format!("Конфликт исходника: {namespace}/{key} в «{first_mod}» и «{second_mod}»")
-            })
-            .collect();
         for m in &mut self.mods {
             if let Some(selected) = previous.get(&m.file_name) {
                 m.selected = *selected;
             }
         }
+        self.refresh_conflicts();
         self.push_log(format!(
             "Найдено модов: {total}, с локализацией: {with_lang}, с книгами: {with_books}, с квестами: {with_quests}, без en_us, книг и квестов: {}",
             self.jars_without_lang
@@ -664,6 +662,11 @@ impl App {
             )
         };
         self.push_toast(LogLevel::Info, toast_text, Duration::from_secs(3));
+    }
+
+    /// Пересчитывает конфликты исходников по текущему выбору модов.
+    fn refresh_conflicts(&mut self) {
+        self.conflicts = crate::model::source_conflicts(&self.mods);
     }
 }
 
@@ -1031,9 +1034,12 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         ui.label("Строк в запросе").on_hover_text(
-                            "Больше — быстрее, но выше риск путаницы строк. Оптимально 10–20.",
+                            "Сколько строк отправлять модели в одном запросе (1–80). Лимит символов растёт вместе с настройкой (~210 символов на строку), поэтому длинные тексты больше не режут батч до 20 строк. Больше — быстрее, но выше риск путаницы строк; оптимально 10–20.",
                         );
-                        ui.add(egui::DragValue::new(&mut self.settings.batch_size).range(1..=80));
+                        ui.add(egui::DragValue::new(&mut self.settings.batch_size).range(1..=80))
+                            .on_hover_text(
+                                "Кликните, чтобы ввести число с клавиатуры, или потяните мышью. Значение применяется к следующему запуску перевода.",
+                            );
                     });
                     ui.checkbox(
                         &mut self.settings.reuse_existing,
@@ -1087,17 +1093,21 @@ impl App {
                             }
                         });
                         if rescan {
+                            sync_pack_name_to_existing(&mut self.settings);
                             self.start_scan();
                         }
                         ui.label(
                             RichText::new(
-                                "Новые переводы дописываются в этот пак — отдельный файл не создаётся.",
+                                "Пока «Имя пака» совпадает с именем выбранного zip (при выборе файла оно подставляется автоматически), новые переводы дописываются в этот же пак. Если изменить «Имя пака», будет создан новый zip в папке вывода на основе выбранного, а исходный файл останется нетронутым.",
                             )
                             .small()
                             .weak(),
                         );
                     }
                     if self.settings.existing_pack != had_pack {
+                        if self.settings.existing_pack {
+                            sync_pack_name_to_existing(&mut self.settings);
+                        }
                         self.start_scan();
                     }
                     ui.checkbox(
@@ -1125,7 +1135,7 @@ impl App {
                     ui.label(RichText::new("Ресурспак").strong());
                     ui.horizontal(|ui| {
                         ui.label("Имя пака").on_hover_text(
-                            "В режиме «авто» имя собирается из названий отмеченных модов + «(RU)». Снимите галочку, чтобы ввести своё.",
+                            "Имя итогового zip-файла в папке вывода. В режиме «авто» оно собирается из названий отмеченных модов + «(RU)»; снимите галочку, чтобы ввести своё. При включённом «Учитывать готовый ресурспак» совпадение имени с выбранным zip дописывает перевод в него, а другое имя создаёт новый пак на его основе.",
                         );
                         ui.checkbox(&mut self.settings.auto_pack_name, "авто");
                     });
@@ -1665,10 +1675,15 @@ impl App {
                 (LogFilter::Model, "Модель"),
                 (LogFilter::Errors, "Ошибки"),
             ] {
-                if ui
-                    .selectable_label(self.log_filter == filter, label)
-                    .clicked()
-                {
+                let response = ui.selectable_label(self.log_filter == filter, label);
+                let response = if filter == LogFilter::Important {
+                    response.on_hover_text(
+                        "Жёлтые строки («ВАЖНО») — предупреждения: перевод продолжается, но что-то стоит проверить (например, конфликты исходников, пропуски или ошибки запросов).",
+                    )
+                } else {
+                    response
+                };
+                if response.clicked() {
                     self.log_filter = filter;
                 }
             }
@@ -1816,6 +1831,7 @@ impl App {
 
     fn mods_panel(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
+            let mut selection_changed = false;
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(!self.scanning, egui::Button::new("Выбрать все"))
@@ -1826,6 +1842,7 @@ impl App {
                             m.selected = true;
                         }
                     }
+                    selection_changed = true;
                 }
                 if ui
                     .add_enabled(!self.scanning, egui::Button::new("Снять все"))
@@ -1834,6 +1851,7 @@ impl App {
                     for m in &mut self.mods {
                         m.selected = false;
                     }
+                    selection_changed = true;
                 }
                 if ui
                     .add_enabled(!self.scanning, egui::Button::new("Только непереведённые"))
@@ -1843,6 +1861,7 @@ impl App {
                         m.selected = m.has_content()
                             && (m.needs_work() || m.book_done < m.book_total);
                     }
+                    selection_changed = true;
                 }
                 ui.checkbox(
                     &mut self.hide_without_lang,
@@ -1853,14 +1872,47 @@ impl App {
                     ui.label("Сканирую…");
                 }
             });
-            for conflict in self.conflict_warnings.iter().take(5) {
-                ui.colored_label(Color32::from_rgb(255, 180, 90), conflict);
+            if selection_changed {
+                self.refresh_conflicts();
             }
-            if self.conflict_warnings.len() > 5 {
-                ui.label(format!(
-                    "Ещё конфликтов: {}",
-                    self.conflict_warnings.len() - 5
-                ));
+            if !self.conflicts.is_empty() {
+                let count = self.conflicts.len();
+                ui.colored_label(
+                    Color32::from_rgb(255, 180, 90),
+                    format!(
+                        "Конфликтов исходника: {count} — один и тот же ключ (namespace/key) в разных выбранных модах имеет разный английский текст. В пак попадёт перевод мода, который идёт позже по списку."
+                    ),
+                )
+                .on_hover_text(CONFLICT_HELP);
+                for conflict in self.conflicts.iter().take(5) {
+                    let mut variants: Vec<String> = conflict
+                        .variants
+                        .iter()
+                        .map(|(mod_name, source)| format!("«{mod_name}»: {}", brief_text(source, 42)))
+                        .collect();
+                    if variants.len() > 3 {
+                        let extra = variants.len() - 3;
+                        variants.truncate(3);
+                        variants.push(format!("ещё {extra}"));
+                    }
+                    ui.colored_label(
+                        Color32::from_rgb(255, 180, 90),
+                        format!(
+                            "   {}/{}: {} → в паке победит «{}»",
+                            conflict.namespace,
+                            conflict.key,
+                            variants.join(" ↔ "),
+                            conflict.winner_mod
+                        ),
+                    )
+                    .on_hover_text(conflict_hover(conflict));
+                }
+                if count > 5 {
+                    ui.label(format!(
+                        "Ещё конфликтов: {} (показаны первые 5; полный список — в --dry-run)",
+                        count - 5
+                    ));
+                }
             }
             ui.separator();
 
@@ -2093,7 +2145,7 @@ impl App {
                                             format!("{done}/{total}")
                                         };
                                         let hover = format!(
-                                            "Книг Patchouli: переведено {done} из {total} · осталось {todo} · страниц {}/{}",
+                                            "Книг Patchouli: переведено {done} из {total} · осталось {todo} · страниц {}/{}\nЦвет: жёлтый — ещё ни одной переведённой книги, серый — переведено частично, зелёный — всё готово.",
                                             m.book_pages_done, m.book_pages
                                         );
                                         ui.label(RichText::new(text).color(color))
@@ -2153,7 +2205,7 @@ impl App {
                                             "1.21+, lang/ru_ru.snbt"
                                         };
                                         let hover = format!(
-                                            "Квесты FTB Quests ({mode}): ключей переведено {done} из {total} · осталось {todo} · строк {} · к переводу {} · записать ключей {}",
+                                            "Квесты FTB Quests ({mode}): ключей переведено {done} из {total} · осталось {todo} · строк {} · к переводу {} · записать ключей {}\nЦвет: жёлтый — ещё не переведено ни одного ключа, серый — переведено частично, зелёный — всё готово.",
                                             m.quest_strings, m.quest_strings_todo, m.quest_keys_write
                                         );
                                         ui.label(RichText::new(text).color(color))
@@ -2185,6 +2237,9 @@ impl App {
                                             RichText::new(status_key(m)).small().color(color),
                                         )
                                         .truncate(),
+                                    )
+                                    .on_hover_text(
+                                        "Цвет статуса: жёлтый — у мода ещё ничего не переведено, серый — переведено частично, зелёный — всё переведено, красный — ошибка.",
                                     );
                                 });
                             });
@@ -2196,6 +2251,7 @@ impl App {
                 if let Some(m) = self.mods.get_mut(index) {
                     m.selected = value;
                 }
+                self.refresh_conflicts();
             }
         });
     }
@@ -2275,6 +2331,51 @@ fn status_key(m: &ModEntry) -> String {
     } else {
         format!("v{}", m.version)
     }
+}
+
+/// При выборе готового ресурспака подставляет имя его файла в «Имя пака»
+/// и выключает «авто», чтобы по умолчанию перевод дописывался в этот же пак.
+/// Если пользователь затем изменит имя — будет создан новый zip на основе пака.
+fn sync_pack_name_to_existing(settings: &mut Settings) {
+    let raw = settings.existing_pack_path.trim();
+    if raw.is_empty() {
+        return;
+    }
+    let path = std::path::Path::new(raw);
+    let Some(stem) = path.file_stem() else {
+        return;
+    };
+    let stem = stem.to_string_lossy().trim().to_string();
+    if stem.is_empty() {
+        return;
+    }
+    settings.pack_name = stem;
+    settings.auto_pack_name = false;
+}
+
+const CONFLICT_HELP: &str = "Что это: один и тот же ключ локализации (namespace/key) есть в нескольких выбранных модах, но английский текст в них разный. В ресурспаке для ключа может храниться только один перевод, поэтому побеждает вариант мода, который идёт позже в списке (при слиянии namespace он перезаписывает остальные).\n\nПочему так: моды нередко дублируют общие ключи (например, в одном namespace) — часто это копипаста с мелкими правками, и тогда конфликт безвреден.\n\nЧто делать: обычно ничего — в игре будет перевод победителя. Если перевод победителя не подходит другому моду, оставьте выбранным только нужный мод и пересоберите пак в обычном режиме (без «Учитывать готовый ресурспак») — тогда в паке будет его вариант.";
+
+fn brief_text(text: &str, max_chars: usize) -> String {
+    let single_line: String = text
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+        .collect();
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let mut cut: String = single_line.chars().take(max_chars).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+fn conflict_hover(conflict: &SourceConflict) -> String {
+    let mut text = format!("{CONFLICT_HELP}\n\nВарианты:\n");
+    for (mod_name, source) in &conflict.variants {
+        text.push_str(&format!("• «{mod_name}»: {source:?}\n"));
+    }
+    text.push_str(&format!("Победит: «{}»", conflict.winner_mod));
+    text
 }
 
 /// Стартовая папка для диалога выбора: корень сборки, если он задан,
@@ -2466,7 +2567,14 @@ fn draw_log_row(ui: &mut egui::Ui, entry: &LogEntry, dark: bool) {
             style.message,
         );
     }
-    response.on_hover_text(entry.message.as_str());
+    if entry.level == LogLevel::Warn {
+        response.on_hover_text(format!(
+            "{}\n\nЖёлтая строка («ВАЖНО») — предупреждение: перевод продолжается, но на это стоит обратить внимание.",
+            entry.message
+        ));
+    } else {
+        response.on_hover_text(entry.message.as_str());
+    }
 }
 
 fn sparkline(ui: &mut egui::Ui, values: &[f32], dark: bool) {

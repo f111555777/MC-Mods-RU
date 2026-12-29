@@ -322,35 +322,59 @@ pub fn format_duration(seconds: f64) -> String {
     }
 }
 
-pub fn source_conflicts(mods: &[ModEntry]) -> Vec<(String, String, String, String)> {
-    let mut sources: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
-    let mut conflicts = Vec::new();
+/// Один ключ локализации встречается в нескольких выбранных модах, но с разным
+/// английским исходником. В ресурспак попадёт только один перевод — вариант
+/// мода, который идёт позже в порядке сканирования (именно он перезаписывает
+/// ключ при слиянии namespace).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceConflict {
+    pub namespace: String,
+    pub key: String,
+    /// Все выбранные моды с этим ключом в порядке сканирования: (мод, исходник).
+    pub variants: Vec<(String, String)>,
+    /// Мод, чей исходник реально используется при переводе (последний по порядку).
+    pub winner_mod: String,
+    pub winner_source: String,
+}
+
+/// Конфликты исходников только среди выбранных модов без ошибок.
+/// Возвращает по одной записи на ключ, отсортировано по namespace/key.
+pub fn source_conflicts(mods: &[ModEntry]) -> Vec<SourceConflict> {
+    let mut by_key: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
     for mod_entry in mods {
+        if !mod_entry.selected || mod_entry.error.is_some() {
+            continue;
+        }
         for namespace in &mod_entry.namespaces {
             for (key, source) in &namespace.entries {
-                let identity = (namespace.namespace.clone(), key.clone());
-                match sources.entry(identity.clone()) {
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert((mod_entry.name.clone(), source.clone()));
-                    }
-                    std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        let (previous_mod, previous_source) = entry.get();
-                        if previous_source != source {
-                            conflicts.push((
-                                identity.0,
-                                identity.1,
-                                previous_mod.clone(),
-                                mod_entry.name.clone(),
-                            ));
-                            entry.insert((previous_mod.clone(), previous_source.clone()));
-                        }
-                    }
-                }
+                by_key
+                    .entry((namespace.namespace.clone(), key.clone()))
+                    .or_default()
+                    .push((mod_entry.name.clone(), source.clone()));
             }
         }
     }
-    conflicts.sort();
-    conflicts.dedup();
+    let mut conflicts = Vec::new();
+    for ((namespace, key), variants) in by_key {
+        let Some((_, first_source)) = variants.first() else {
+            continue;
+        };
+        if variants.iter().all(|(_, source)| source == first_source) {
+            continue;
+        }
+        let Some((winner_mod, winner_source)) = variants.last().cloned() else {
+            continue;
+        };
+        // Все варианты совпадают — конфликта нет; иначе сохраняем
+        // участников в порядке сканирования и победителя (последнего).
+        conflicts.push(SourceConflict {
+            namespace,
+            key,
+            variants,
+            winner_mod,
+            winner_source,
+        });
+    }
     conflicts
 }
 
@@ -509,27 +533,64 @@ mod tests {
         assert_eq!(suggested_pack_name(&mods), "A + 5 (RU)");
     }
 
+    fn source_entries(name: &str, selected: bool, entries: &[(&str, &str)]) -> ModEntry {
+        let mut m = entry(name, selected);
+        m.namespaces = vec![NamespaceLangs {
+            namespace: "minecraft".to_string(),
+            entries: entries
+                .iter()
+                .map(|(key, source)| (key.to_string(), source.to_string()))
+                .collect(),
+            mod_existing: BTreeMap::new(),
+            existing: BTreeMap::new(),
+        }];
+        m
+    }
+
     #[test]
     fn source_conflict_detects_different_sources_for_same_key() {
-        let mut first = entry("Mod A", true);
-        first.namespaces = vec![NamespaceLangs {
-            namespace: "minecraft".to_string(),
-            entries: vec![("item.name".to_string(), "Hello".to_string())],
-            mod_existing: BTreeMap::new(),
-            existing: BTreeMap::new(),
-        }];
-        let mut second = entry("Mod B", true);
-        second.namespaces = vec![NamespaceLangs {
-            namespace: "minecraft".to_string(),
-            entries: vec![("item.name".to_string(), "Greetings".to_string())],
-            mod_existing: BTreeMap::new(),
-            existing: BTreeMap::new(),
-        }];
+        let first = source_entries("Mod A", true, &[("item.name", "Hello")]);
+        let second = source_entries("Mod B", true, &[("item.name", "Greetings")]);
 
         let conflicts = source_conflicts(&[first, second]);
         assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].0, "minecraft");
-        assert_eq!(conflicts[0].1, "item.name");
+        let conflict = &conflicts[0];
+        assert_eq!(conflict.namespace, "minecraft");
+        assert_eq!(conflict.key, "item.name");
+        assert_eq!(
+            conflict.variants,
+            vec![
+                ("Mod A".to_string(), "Hello".to_string()),
+                ("Mod B".to_string(), "Greetings".to_string()),
+            ]
+        );
+        assert_eq!(conflict.winner_mod, "Mod B");
+        assert_eq!(conflict.winner_source, "Greetings");
+    }
+
+    #[test]
+    fn source_conflict_ignores_identical_sources_and_unselected_mods() {
+        let first = source_entries("Mod A", true, &[("item.name", "Hello")]);
+        let same = source_entries("Mod B", true, &[("item.name", "Hello")]);
+        let unselected = source_entries("Mod C", false, &[("item.name", "Other")]);
+        let errors = {
+            let mut m = source_entries("Broken", true, &[("item.name", "Broken")]);
+            m.error = Some("битый jar".to_string());
+            m
+        };
+        assert!(source_conflicts(&[first, same, unselected, errors]).is_empty());
+    }
+
+    #[test]
+    fn source_conflict_winner_is_last_selected_mod() {
+        let first = source_entries("Mod A", true, &[("item.name", "Hello")]);
+        let second = source_entries("Mod B", true, &[("item.name", "Greetings")]);
+        let third = source_entries("Mod C", true, &[("item.name", "Greetings")]);
+
+        let conflicts = source_conflicts(&[first, second, third]);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].winner_mod, "Mod C");
+        assert_eq!(conflicts[0].variants.len(), 3);
     }
 
     #[test]

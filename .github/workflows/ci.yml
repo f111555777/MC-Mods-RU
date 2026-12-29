@@ -21,14 +21,15 @@ jobs:
   test:
     name: fmt + tests (Windows)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Rust toolchain (stable, rustfmt)
+      - name: Rust toolchain (stable, rustfmt, clippy)
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -37,6 +38,9 @@ jobs:
 
       - name: Formatting
         run: cargo fmt --all -- --check
+
+      - name: Clippy (предупреждения не блокируют)
+        run: cargo clippy --all-targets --locked
 
       - name: Tests
         run: cargo test --locked --all-targets

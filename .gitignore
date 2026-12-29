@@ -1,6 +1,23 @@
 # Сборка Rust
 /target
 *.pdb
+*.exe
+*.dll
+
+# Локальные данные приложения (могут содержать API-ключ, переводы и пути)
+config.json
+config.json.*
+library/
+library.db
+library.db-*
+cache/
+progress/
+translations.json
+translations.json.*
+progress.json
+*.translation-report.json
+*.jsonl
+*.zip
 
 # Временные файлы приложения и редакторов
 *.tmp

@@ -1,0 +1,71 @@
+name: "🐞 Баг"
+description: "Что-то работает не так, как ожидалось"
+title: "[Баг] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за отчёт! **Не прикладывайте `config.json`, API-ключи, токены и пути с именем пользователя.**
+        Об уязвимостях сообщайте приватно по [SECURITY.md](https://github.com/f111555777/vverx/blob/main/SECURITY.md), а не через публичный issue.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: Что произошло
+      description: Кратко опишите проблему и что вы ожидали увидеть.
+      placeholder: "Например: после нажатия «Перевести» приложение закрывается..."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: |
+        1. Открыть ...
+        2. Выбрать ...
+        3. Нажать ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Логи и журнал
+      description: Строки из журнала приложения или консоли. Удалите личные пути, ключи и токены.
+      render: text
+  - type: input
+    id: app-version
+    attributes:
+      label: Версия приложения или коммит
+      placeholder: "0.1.0 или хеш коммита"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Версия Windows
+      placeholder: "Windows 11 24H2"
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Провайдер перевода
+      options:
+        - llama.cpp (локально)
+        - Облако (OpenAI-совместимый API)
+        - Без перевода (скан, dry-run, запись пака)
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Модель и версия Minecraft
+      placeholder: "qwen3.5-9b · Minecraft 1.20.1 (pack_format 15)"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Проверки
+      options:
+        - label: Я удалил(а) из логов и вложений API-ключи, токены и личные данные
+          required: true
+        - label: Я поискал(а) похожие issue и не нашёл(ла) дубликат

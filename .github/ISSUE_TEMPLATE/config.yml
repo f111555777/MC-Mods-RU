@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "🔒 Сообщить об уязвимости"
+    url: "https://github.com/f111555777/vverx/security/policy"
+    about: "Приватное сообщение об уязвимости. Не создавайте для этого публичный issue."
+  - name: "📖 Документация и быстрый старт"
+    url: "https://github.com/f111555777/vverx#readme"
+    about: "Возможности, CLI, ограничения и известные проблемы."

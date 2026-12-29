@@ -7,7 +7,7 @@
 
 - Windows 10/11 (основная платформа; `options.txt`, локальное время в журнале и часть
   путей завязаны на Windows).
-- Стабильный Rust с поддержкой edition 2024 (1.85+).
+- Стабильный Rust 1.96+ (edition 2024; проверено на 1.100).
 - Для скрипта чистки `scripts/clean_corrupted.mjs` — Node.js 22+.
 - Для ручной проверки перевода — запущенный `llama-server` (llama.cpp) или
   OpenAI-совместимый API.
@@ -30,7 +30,7 @@ cargo test --locked
 cargo build --release
 ```
 
-- Юнит-тесты живут рядом с кодом в `#[cfg(test)] mod tests`; сейчас их **82**.
+- Юнит-тесты живут рядом с кодом в `#[cfg(test)] mod tests`; сейчас их **121**.
 - Форматирование обязательно (`cargo fmt`); CI проверяет `fmt` и `test` на Windows.
 - Предупреждения `clippy` полезно разбирать, но их наличие не блокирует PR.
 - Если меняете логику токенов, валидации или библиотеки — добавьте тест на новое
@@ -49,6 +49,7 @@ cargo build --release
 | Версия игры, `pack_format`, `options.txt` | `src/game.rs` |
 | Настройки, провайдеры, `MCMOD_RU_HOME` | `src/settings.rs` |
 | Книги Patchouli (`en_us` → `ru_ru`) | `src/books.rs`, `docs/BOOKS_SPEC.md` |
+| Квесты FTB Quests (modern и legacy) | `src/quests.rs`, `src/snbt.rs`, `docs/QUESTS_SPEC.md` |
 
 ## Стиль коммитов и документации
 
@@ -56,16 +57,29 @@ cargo build --release
   `fix:`, `feat:`, `docs:`, `refactor:`, `style:`, `test:`.
 - Тексты интерфейса, комментарии и документация — на русском языке.
 - Комментарии пишем «почему», а не «что»; не добавляйте шумных комментариев.
-- Не коммитьте `config.json`, ключи API, `.zip`-паки и результаты прогонов.
+- Не коммитьте `config.json` (и `config.json.bak`), ключи API, `library.db`, `translations.json`,
+  `progress.json`, `.zip`-паки, `*.jsonl` и результаты прогонов — они уже в `.gitignore`.
 - Не добавляйте зависимости без необходимости и не меняйте `Cargo.lock` вручную.
+
+## Общение и безопасность
+
+- Участвуя в проекте, вы соглашаетесь с [кодексом поведения](CODE_OF_CONDUCT.md).
+- Об уязвимостях сообщайте приватно по [SECURITY.md](SECURITY.md), а не через публичный issue.
+- В issue, PR и логах не должно быть API-ключей, `config.json`, `library.db` и путей с именем
+  пользователя. Проверяйте вложения и вывод `--dry-run` перед публикацией.
+- Проект бесплатный: мы не добавляем платные функции, рекламу, донаты и подобные модули.
 
 ## Документация
 
 - [README.md](README.md) — обзор, быстрый старт, CLI, ограничения.
+- [README.en.md](README.en.md) — краткий английский обзор.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — устройство модулей и потоков данных.
 - [docs/CHANGELOG.md](docs/CHANGELOG.md) — история изменений.
 - [docs/audit/README.md](docs/audit/README.md) — что исправлено и что осталось по аудиту.
 - [docs/BOOKS_SPEC.md](docs/BOOKS_SPEC.md) — спека и статус реализации книг Patchouli.
+- [docs/QUESTS_SPEC.md](docs/QUESTS_SPEC.md) — спека и статус реализации квестов FTB Quests.
+- [SECURITY.md](SECURITY.md) — политика безопасности и известные ограничения.
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — кодекс поведения участников.
 
 ## Хорошие первые задачи
 

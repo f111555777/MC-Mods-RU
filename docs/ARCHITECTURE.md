@@ -1,7 +1,7 @@
 # Архитектура MC Mods RU
 
 Документ описывает, из чего состоит приложение, как проходит строка от `.jar` до ресурспака
-и где что хранится. Актуально на 26.12.2026 (**111 тестов**, схема библиотеки v1,
+и где что хранится. Актуально на 29.12.2026 (**121 тест**, схема библиотеки v1,
 `PROMPT_VERSION = "v2"`, книги Patchouli и квесты FTB Quests встроены в общий пайплайн).
 
 ## 1. Общая картина
@@ -63,7 +63,7 @@ CLI-команда (`--scan`, `--run`, `--library-*`, `--help`) или граф�
 | `src/main.rs` | ~400 | Разбор аргументов CLI (`--scan`, `--run`, `--dry-run`, `--pack`, `--instance`, `--library-*`), печать отчётов (включая сводку квестов), запуск eframe (`MC Mods RU`, 1120×760). |
 | `src/app.rs` | ~2520 | Всё окно egui: тема и шрифты, панель настроек, таблица модов (столбцы «Книги», «Стр. книг», «Квесты»), живой статус (в т. ч. `Phase::Quests` и отдельная полоса квестов), спарклайн, журнал, тосты, диалоги выбора папок. |
 | `src/model.rs` | ~550 | `ModEntry` (счётчики книг `book_*` и квестов `is_quests`/`quest_legacy`/`quest_keys`/`quest_keys_done`/`quest_strings`/`quest_strings_todo`/`quest_keys_write`, `has_quest_work()`, `display_strings()`/`display_todo()`), `NamespaceLangs`, `ScanReport`, `LogLevel`, `LogLine`, `Phase` (+ `Quests`), `Progress`, сводки `lang_summary`/`books_summary`/`quests_summary`. |
-| `src/settings.rs` | ~360 | `Settings` и `ProviderKind`, значения по умолчанию (`books = true`, `quests = true`), загрузка/сохранение `config.json`, `MCMOD_RU_HOME`, `config_dir`/`data_dir`, `quests_dir()` (`<instance_root>/config/ftbquests/quests` или рядом с `mods_dir`), проверка HTTPS для OpenAI. |
+| `src/settings.rs` | ~360 | `Settings` и `ProviderKind`, значения по умолчанию (`books = true`, `quests = true`), загрузка/сохранение `config.json`, `MCMOD_RU_HOME`, `config_dir`/`data_dir`, `quests_dir()` (`<instance_root>/config/ftbquests/quests` или рядом с `mods_dir`), `openai_url_error()` — проверка URL OpenAI (только `https://`, кроме локальных `127.0.0.1`/`localhost`/`[::1]`), `Settings` намеренно без `Debug` (внутри `openai_key`). |
 | `src/scan.rs` | ~600 | Рекурсивный обход `mods`, чтение метаданных (`fabric.mod.json`, `mods.toml`, `mcmod.info`), извлечение `en_us`/`ru_ru` из jar, сборка `BookLangMap` (покрытие lang-ключей), вызов `books::scan`, слияние с готовым паком, подсчёт `todo`/библиотеки/кэша; в конце — `quests::scan` и синтетическая запись `FTB Quests` (даже если `.jar` нет). |
 | `src/books.rs` | ~1760 | Книги Patchouli: пути `assets/<ns>/patchouli_books/<book>/en_us/<rel>.json` → `ru_ru`, без `templates/`, пропуск книг с `use_resource_pack: false`, белый список ключей (включая `heading`, без `macros` и служебных поддеревьев), `scan` → `BookCounts` (готовность по `ru_ru` в jar/паке, кэшу, lang-ключам), `apply_counts`, `collect_sources`, `translate_selected`/`translate_with` (кэш, батчи, повторы по одной с подсказкой, отмена, лог), `BookTranslation { files, pages, strings, misses }`. |
 | `src/quests.rs` | ~1730 | Квесты FTB Quests: `detect_mode` (`Modern` — `lang/en_us*`, `Legacy` — `chapters/`), `scan` → `QuestCounts`/`QuestScan`, `make_entry` (синтетический `ModEntry`), `collect_sources` (защита кэша от чистки), `translate_dir`/`translate_dir_with`: modern — чтение `en_us`/`ru_ru` (корень + split), перевод, консолидированный `lang/ru_ru.snbt` и починка испорченных split-файлов; legacy — обход SNBT-полей, перевод по спанам с конца файла, `<файл>.mcmod-ru.bak`; `QuestTranslation { mode, keys, strings, misses }`, `QuestMissEntry`. |
@@ -71,17 +71,14 @@ CLI-команда (`--scan`, `--run`, `--library-*`, `--help`) или граф�
 | `src/lang.rs` | ~180 | Разбор/сериализация JSON-локализаций (плоские и вложенные ключи), legacy `.lang`, BOM, декодирование cp1251, имена файлов `ru_ru.json` / `ru_RU.lang`. |
 | `src/packsource.rs` | ~215 | `load(&Path)` — чтение `assets/<ns>/lang/ru_ru.*` из выбранного zip; `load_book_pages(&Path)` — `assets/<ns>/patchouli_books/<book>/ru_ru/**/*.json` (без `templates/`, лимит 64 МиБ на запись). |
 | `src/text.rs` | ~710 | Защита жёстких токенов маркерами `[[n]]` (включая Patchouli `$(...)`, значения `{...}` и literal `\n`), удаление/восстановление цветов `§x` и `&x`, проверка баланса токенов, артефакты `%`, эвристики обрыва и `needs_translation`. |
-| `src/providers.rs` | ~500 | HTTP-клиент `ureq`: llama.cpp (`/v1/chat/completions`, `/v1/models`) и OpenAI-совместимый (`/chat/completions`, `/models`), structured output, разбор ответа, валидация переводов (`validate_translation`: бренд-исключение только для аббревиатур из одних заглавных букв в исходнике без токенов/цветовых кодов), повторы на уровне ошибок API. |
+| `src/providers.rs` | ~500 | HTTP-клиент `ureq`: llama.cpp (`/v1/chat/completions`, `/v1/models`) и OpenAI-совместимый (`/chat/completions`, `/models`), structured output, разбор ответа, валидация переводов (`validate_translation`: бренд-исключение только для аббревиатур из одних заглавных букв в исходнике без токенов/цветовых кодов), повторы на уровне ошибок API; проверка HTTPS для OpenAI перед каждым запросом и маскировка ключа в тексте ошибок (`[redacted]`). |
 | `src/translate.rs` | ~1990 | Оркестрация прогона: очередь, батчи, кэш `translations.json`, lookup в библиотеке, запросы, `PromptKind::{Plain, Book, Quest}` (`build_prompt_kind`/`request_many_ex`/`judge_kind`), `judge` (включая книжную проверку `\n` и `Miss::LineBreaks`), дозапросы, `Retain`, этап книг, этап квестов (`quests::translate_dir`), запись пака (`write_pack_skeleton`/`append_entries`), отчёт о пропусках (`entries`/`book_misses`/`quest_misses`), `Outcome` (в т. ч. `quest_keys`/`quest_strings`/`quest_misses`), события для UI. |
 | `src/library.rs` | ~1450 | SQLite-библиотека переводов (WAL): схема v1, `lookup_valid`, `put_global_batch`/`put_mod_batch`, harvest, импорт/экспорт JSONL, миграция старого кэша, статистика, `vacuum`. |
 | `src/pack.rs` | ~690 | `write_resource_pack` / `write_pack_skeleton` (новый zip), `update_resource_pack` (дописать lang в готовый), `append_entries` (добавить/заменить файлы книг в существующем zip), `pack.mcmeta`, санитизация имени, `.tmp` + `.bak`. |
 | `src/game.rs` | ~375 | Определение корня сборки и версии Minecraft, таблица `PACK_FORMATS`, `pack_format_for`, включение пака в `options.txt` (атомарно, с бэкапом). |
 | `scripts/clean_corrupted.mjs` | ~520 | Node.js 22+ скрипт чистки испорченных записей в `library.db` и `translations.json`. |
 
-Тесты (`#[cfg(test)]`) распределены по модулям: `text.rs` — 15, `books.rs` — 14,
-`providers.rs` — 12, `library.rs` — 10, `pack.rs` — 8, `quests.rs` — 7, `snbt.rs` — 7,
-`game.rs` — 6, `model.rs` — 6, `settings.rs` — 6, `translate.rs` — 6, `lang.rs` — 5,
-`scan.rs` — 4, `app.rs` — 3, `packsource.rs` — 2. Итого **111 тестов** (`cargo test`).
+Тесты (`#[cfg(test)]`) распределены по модулям; всего **121 тест** (`cargo test`).
 
 ## 3. Путь одной строки
 
@@ -105,7 +102,9 @@ CLI-команда (`--scan`, `--run`, `--library-*`, `--help`) или граф�
      `additionalProperties: false`;
    - для llama.cpp: `response_format` как json_schema + `chat_template_kwargs.enable_thinking = false`,
      температура из настроек; таймауты: connect 20 с, запрос 300 с;
-   - для OpenAI-совместимого: тот же чат без схемы (обычный JSON), ключ в `Authorization`.
+   - для OpenAI-совместимого: тот же чат без схемы (обычный JSON), ключ в `Authorization`;
+     перед запросом повторно проверяется HTTPS (`openai_url_error`), а ключ в тексте ошибок
+     провайдера заменяется на `[redacted]`.
 4. **Проверка (`judge` в `translate.rs` + `text.rs`)**
    - токены исходника заменяются маркерами `[[0]]`, `[[1]]`… (у каждого вхождения свой маркер);
    - ответ модели: `restore` возвращает токены; лишние маркеры при наличии токенов → `Broken`,

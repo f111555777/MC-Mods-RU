@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::settings::{ProviderKind, Settings};
+use crate::settings::{ProviderKind, Settings, openai_url_error};
 use crate::text::strip_tokens;
 
 const SYSTEM_PROMPT: &str = r#"Ты — профессиональный переводчик интерфейсов Minecraft-модов на русский язык.
@@ -62,6 +62,15 @@ fn trim_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 
+/// Прячет ключ в тексте ошибки, если провайдер вернул его в теле ответа.
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "[redacted]")
+    }
+}
+
 /// llama.cpp: адрес можно указывать и корнем сервера, и с `/v1` на конце.
 fn llama_base(url: &str) -> String {
     let url = trim_url(url);
@@ -99,6 +108,13 @@ impl Translator {
         if self.model.is_empty() {
             bail!("не задана модель в настройках");
         }
+        if self.kind == ProviderKind::OpenAi {
+            // Повторная проверка перед каждым запросом: конфиг могли поправить
+            // вручную или он остался от старой версии, ключ не должен уйти по HTTP.
+            if let Some(err) = openai_url_error(&self.base) {
+                bail!("{err}");
+            }
+        }
         let url = format!("{}{}", self.base, path);
         let mut request = self
             .agent
@@ -130,7 +146,7 @@ impl Translator {
         }
 
         if !(200..300).contains(&status) {
-            let brief = text.chars().take(400).collect::<String>();
+            let brief = redact_secret(&text.chars().take(400).collect::<String>(), &self.key);
             return Err(ApiError {
                 status,
                 retry_after,
@@ -141,7 +157,7 @@ impl Translator {
         serde_json::from_str::<Value>(&text).with_context(|| {
             format!(
                 "ответ не JSON: {}",
-                text.chars().take(200).collect::<String>()
+                redact_secret(&text.chars().take(200).collect::<String>(), &self.key)
             )
         })
     }
@@ -209,6 +225,9 @@ pub fn list_models(settings: &Settings) -> Result<Vec<String>> {
     if base.is_empty() {
         bail!("не задан адрес API");
     }
+    if let Some(err) = settings.openai_https_required() {
+        bail!("{err}");
+    }
 
     match settings.provider {
         ProviderKind::Llama => {
@@ -265,10 +284,11 @@ pub fn list_models(settings: &Settings) -> Result<Vec<String>> {
             }
             if !(200..300).contains(&status) {
                 // Иначе 401 «неверный ключ» выглядел бы как «соединение есть, моделей нет».
-                bail!(
-                    "{url} вернул HTTP {status}: {}",
-                    text.chars().take(300).collect::<String>()
+                let brief = redact_secret(
+                    &text.chars().take(300).collect::<String>(),
+                    settings.api_key(),
                 );
+                bail!("{url} вернул HTTP {status}: {brief}");
             }
             let value: Value = serde_json::from_str(&text).context("ответ сервера не JSON")?;
             let models = value
@@ -420,7 +440,9 @@ pub fn parse_translations(raw: &str, sources: &[String]) -> Vec<Option<String>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{llama_base, parse_translations, translation_valid, validate_translation};
+    use super::{
+        llama_base, parse_translations, redact_secret, translation_valid, validate_translation,
+    };
 
     #[test]
     fn llama_base_accepts_root_and_v1() {
@@ -429,6 +451,15 @@ mod tests {
             llama_base("http://127.0.0.1:8080/v1/"),
             "http://127.0.0.1:8080"
         );
+    }
+
+    #[test]
+    fn error_text_redacts_api_key() {
+        assert_eq!(
+            redact_secret("invalid key sk-secret-123", "sk-secret-123"),
+            "invalid key [redacted]"
+        );
+        assert_eq!(redact_secret("no key here", ""), "no key here");
     }
 
     #[test]

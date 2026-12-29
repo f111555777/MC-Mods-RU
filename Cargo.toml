@@ -2,7 +2,12 @@
 name = "mcmod-ru"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.96"
 description = "Перевод модов Minecraft на русский язык"
+license = "MIT"
+repository = "https://github.com/f111555777/vverx"
+readme = "README.md"
+publish = false
 
 [dependencies]
 anyhow = "1.0.105"

@@ -208,7 +208,7 @@
   `quests_flag_is_read_from_config`; `text.rs`:
   `protects_quest_braces_formatting_and_literal_newlines`; `providers.rs`:
   `digits_and_color_codes_do_not_turn_english_into_a_brand`.
-- Всего в проекте — **111 тестов** (`cargo test`).
+- Всего в проекте — **121 тест** (`cargo test`, на 29.12.2026; на момент реализации квестов было 111).
 
 ## Ограничения и что не сделано
 

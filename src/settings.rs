@@ -41,7 +41,9 @@ impl LibraryMode {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+// Debug намеренно не реализуется: в структуре хранится openai_key,
+// а случайный вывод настроек в лог не должен раскрывать ключ.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub instance_root: String,
@@ -236,18 +238,10 @@ impl Settings {
     /// Локальные адреса (127.0.0.1/localhost) допускаются для своего сервера.
     pub fn openai_https_required(&self) -> Option<String> {
         if self.provider == ProviderKind::OpenAi {
-            let url = self.openai_url.trim();
-            if !url.is_empty()
-                && url.starts_with("http://")
-                && !url.starts_with("http://127.0.0.1")
-                && !url.starts_with("http://localhost")
-            {
-                return Some(format!(
-                    "OpenAI-провайдер требует URL со схемой https (найдено http): {url}"
-                ));
-            }
+            openai_url_error(&self.openai_url)
+        } else {
+            None
         }
-        None
     }
 
     pub fn config_path() -> PathBuf {
@@ -303,6 +297,60 @@ impl Settings {
     }
 }
 
+/// Проверяет, что authority HTTP-URL указывает ровно на локальный хост
+/// (`127.0.0.1`, `localhost` или `[::1]`) и не содержит лишних символов
+/// после хоста/порта. `localhost.evil.example` и `localhost@evil.example`
+/// локальными не считаются.
+fn is_local_http_authority(authority: &str) -> bool {
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let (host, rest) = if let Some(after_open) = host_port.strip_prefix('[') {
+        match after_open.split_once(']') {
+            Some((host, rest)) => (host, rest),
+            None => return false,
+        }
+    } else {
+        match host_port.find(':') {
+            Some(idx) => (&host_port[..idx], &host_port[idx..]),
+            None => (host_port, ""),
+        }
+    };
+    let port_ok = rest.is_empty()
+        || (rest.starts_with(':')
+            && rest.len() > 1
+            && rest[1..].chars().all(|ch| ch.is_ascii_digit()));
+    port_ok
+        && matches!(
+            host.to_ascii_lowercase().as_str(),
+            "127.0.0.1" | "localhost" | "::1"
+        )
+}
+
+/// Проверяет URL OpenAI-провайдера: только `https://`, кроме локальных
+/// `http://127.0.0.1`, `http://localhost` и `http://[::1]` (свой сервер).
+/// Возвращает текст ошибки, если URL небезопасен.
+pub fn openai_url_error(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return None;
+    }
+    if lower.starts_with("http://") {
+        let authority = url[7..].split(['/', '?', '#']).next().unwrap_or("");
+        if is_local_http_authority(authority) {
+            return None;
+        }
+        return Some(format!(
+            "OpenAI-провайдер требует URL со схемой https (найдено http): {url}"
+        ));
+    }
+    Some(format!(
+        "OpenAI-провайдер поддерживает только https:// (или локальный http://127.0.0.1 / http://localhost / http://[::1]): {url}"
+    ))
+}
+
 static LOAD_WARNING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Ошибка чтения конфига при последнем `load()` — показать пользователю.
@@ -354,7 +402,7 @@ fn default_minecraft_mods_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProviderKind, parse_config};
+    use super::{ProviderKind, openai_url_error, parse_config};
 
     #[test]
     fn config_with_bom_is_parsed() {
@@ -398,5 +446,32 @@ mod tests {
     fn quests_flag_is_read_from_config() {
         let parsed = parse_config(br#"{"quests":false}"#).expect("конфиг должен читаться");
         assert!(!parsed.quests);
+    }
+
+    #[test]
+    fn openai_url_requires_https_except_local_hosts() {
+        assert_eq!(openai_url_error("https://api.example.com/v1"), None);
+        assert_eq!(openai_url_error("http://127.0.0.1:11434/v1"), None);
+        assert_eq!(openai_url_error("http://localhost:8080/v1"), None);
+        assert_eq!(openai_url_error("http://LOCALHOST/v1"), None);
+        assert_eq!(openai_url_error("http://[::1]:8080/v1"), None);
+        assert_eq!(openai_url_error("http://[::1]/v1"), None);
+        for unsafe_url in [
+            "http://example.com/v1",
+            "HTTP://api.example.com/v1",
+            "ftp://api.example.com/v1",
+            "http://localhost.evil.example/v1",
+            "http://127.0.0.1.evil.example/v1",
+            "http://localhost@evil.example/v1",
+            "http://[::1].evil.example/v1",
+            "http://localhost:8080@evil.example/v1",
+            "http://localhost:abc/v1",
+            "http://::1/v1",
+        ] {
+            assert!(
+                openai_url_error(unsafe_url).is_some(),
+                "должен быть отклонён: {unsafe_url}"
+            );
+        }
     }
 }
